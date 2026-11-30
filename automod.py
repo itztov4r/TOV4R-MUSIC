@@ -1,4 +1,4 @@
-"""Bounded guild-scoped moderation; no automatic bans or content retention."""
+"""Bounded guild-scoped moderation; opt-in three-strike bans, no stored message content."""
 import re
 import time
 import logging
@@ -35,6 +35,25 @@ def incident(store,guild,user,channel,message,reason,now):
         n=store.db.execute("SELECT COUNT(*) n FROM automod_incidents WHERE guild=? AND user=? AND at>? AND dismissed=0",(guild,user,now-WINDOW)).fetchone()["n"]
         return cur.lastrowid,n
 
+def policy_count(store,guild,user,cfg,now):
+    if not cfg.get("ban_after_3") or not cfg.get("automod_ban_start"): return 0
+    start=max(now-WINDOW,cfg["automod_ban_start"]/1000)
+    previous=store.one("SELECT MAX(at) AS at FROM automod_incidents WHERE guild=? AND user=? AND action='banned' AND at>=?",(guild,user,start))
+    if previous and previous["at"] is not None: start=max(start,previous["at"])
+    row=store.one("SELECT COUNT(*) AS n FROM automod_incidents WHERE guild=? AND user=? AND at>? AND dismissed=0",(guild,user,start))
+    return row["n"]
+
+def protected(member):
+    p=member.guild_permissions
+    return member.bot or member.id==member.guild.owner_id or any(getattr(p,k,False) for k in ("administrator","manage_guild","manage_messages","manage_roles","moderate_members","ban_members","kick_members"))
+
+def warning_text(lang,server,reason,iid,count,ban_mode,action):
+    if lang=="fr":
+        return f"TOV4R • {server} — Avertissement {count}/3" + (f" (bannissement au 3e incident en 24 h)" if ban_mode else "") + f"\nMotif : {reason}. Cas #{iid}. {action}. Contactez le staff si c'est une erreur."
+    if lang=="darija":
+        return f"TOV4R • {server} — Warning {count}/3" + (" (3 warnings f 24h = ban)" if ban_mode else "") + f"\nSabab: {reason}. Case #{iid}. {action}. Hder m3a staff ila kan ghalat."
+    return f"TOV4R • {server} — Warning {count}/3" + (" (third incident in 24h = ban)" if ban_mode else "") + f"\nReason: {reason}. Case #{iid}. {action}. Contact staff if this was a mistake."
+
 class AutoMod:
     def __init__(self,bot):
         self.bot=bot
@@ -58,7 +77,7 @@ class AutoMod:
         return None
     async def handle(self,message,edited=False):
         member=message.author; guild=message.guild
-        if member.bot or member.guild_permissions.manage_messages or member.guild_permissions.administrator or member.id==guild.owner_id: return False
+        if protected(member): return False
         cfg=self.bot.store.config(guild.id)
         reason=self.reason(message,cfg,edited)
         if not reason: return False
@@ -70,19 +89,41 @@ class AutoMod:
             record=incident(self.bot.store,guild.id,member.id,message.channel.id,message.id,reason,time.time())
             if record is None: return True
             iid,count=record
-            mins=escalation(count) if cfg["automod_progressive"] and reason in ("Message flood","Repeated messages","Mass mentions") else 0
+            cfg=self.bot.store.config(guild.id)
+            strikes=policy_count(self.bot.store,guild.id,member.id,cfg,time.time())
+            ban_mode=cfg["ban_after_3"]
             action="removed; warning recorded"
-            if mins and guild.me.guild_permissions.moderate_members and member.top_role<guild.me.top_role and not member.is_timed_out():
-                try:
-                    await member.timeout(timedelta(minutes=mins),reason=f"TOV4R AutoMod case {iid}: {reason}")
-                    action=f"timeout {mins} min"
-                except discord.HTTPException: action="removed; timeout refused"
-            self.bot.store.run("UPDATE automod_incidents SET action=? WHERE guild=? AND id=?",(action,guild.id,iid))
-            # A single private notice; closed DMs are fine. Never expose message contents.
-            try: await member.send(f"TOV4R • {guild.name}: message removed ({reason}). Case #{iid}. {action}. Contact server staff if this was a mistake.",allowed_mentions=discord.AllowedMentions.none())
+            # Notify privately before any removal from the server. Never copy the message.
+            try:
+                if ban_mode:
+                    notice=warning_text(cfg["language"],guild.name,reason,iid,min(strikes,3),True,action)
+                else:
+                    notice=f"TOV4R • {guild.name}: message removed ({reason}). Case #{iid}. Warning recorded. Contact staff if this was a mistake."
+                await member.send(notice,allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException: pass
+            # Recheck the policy and the live member before a consequential action.
+            cfg=self.bot.store.config(guild.id)
+            if cfg["ban_after_3"] and policy_count(self.bot.store,guild.id,member.id,cfg,time.time())>=3:
+                try:
+                    live=await guild.fetch_member(member.id)
+                    current=self.bot.store.config(guild.id)
+                    if current["ban_after_3"] and policy_count(self.bot.store,guild.id,member.id,current,time.time())>=3:
+                        if not protected(live) and guild.me and guild.me.guild_permissions.ban_members and live.top_role<guild.me.top_role:
+                            await live.ban(reason=f"TOV4R AutoMod: three strikes in 24h; case {iid}",delete_message_seconds=0)
+                            action="banned"
+                        else: action="removed; ban unavailable (permissions or protected member)"
+                except discord.NotFound: action="removed; member no longer available"
+                except discord.HTTPException: action="removed; ban refused"
+            elif not cfg["ban_after_3"]:
+                mins=escalation(count) if cfg["automod_progressive"] and reason in ("Message flood","Repeated messages","Mass mentions") else 0
+                if mins and guild.me and guild.me.guild_permissions.moderate_members and member.top_role<guild.me.top_role and not member.is_timed_out():
+                    try:
+                        await member.timeout(timedelta(minutes=mins),reason=f"TOV4R AutoMod case {iid}: {reason}")
+                        action=f"timeout {mins} min"
+                    except discord.HTTPException: action="removed; timeout refused"
+            self.bot.store.run("UPDATE automod_incidents SET action=? WHERE guild=? AND id=?",(action,guild.id,iid))
             channel=guild.get_channel(cfg["security_channel"] or cfg["logs_channel"])
-            if isinstance(channel,discord.TextChannel) and not public_access(self.bot,guild,channel):
+            if guild.me and isinstance(channel,discord.TextChannel) and not public_access(self.bot,guild,channel):
                 # Require no explicit view grants except administrators, bot, or configured support.
                 safe=True
                 for target,ow in channel.overwrites.items():
@@ -91,7 +132,7 @@ class AutoMod:
                             safe=False; break
                 if safe:
                     try:
-                        await channel.send(embed=discord.Embed(title=f"TOV4R • AutoMod #{iid}",description=f"Member ID: {member.id}\nReason: {reason}\nRecent incidents: {count}\nAction: {action}",colour=0xef3340),allowed_mentions=discord.AllowedMentions.none())
+                        await channel.send(embed=discord.Embed(title=f"TOV4R • AutoMod #{iid}",description=f"Member ID: {member.id}\nReason: {reason}\nRecent incidents: {count}\nPolicy strikes: {strikes}/3\nAction: {action}",colour=0xef3340),allowed_mentions=discord.AllowedMentions.none())
                     except discord.HTTPException: pass
             return True
 
@@ -120,6 +161,6 @@ class AutoModCommands(commands.Cog):
         target=i.guild.get_member(r["user"])
         if target and i.user.id!=i.guild.owner_id and target.top_role>=i.user.top_role: return await reply(i,"Cannot moderate this member.")
         self.bot.store.run("UPDATE automod_incidents SET dismissed=1 WHERE guild=? AND id=?",(i.guild_id,case_id))
-        await reply(i,"Case dismissed. Existing timeouts are not changed; use /untimeout if appropriate.")
+        await reply(i,"Case dismissed. Existing sanctions are not reversed; use /untimeout or /unban if appropriate.")
     async def cog_app_command_error(self,i,error):
         await reply(i,"Moderation permission required or action unavailable.")

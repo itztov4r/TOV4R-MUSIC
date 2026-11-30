@@ -1,6 +1,7 @@
 import unittest
 from store import Store
-from automod import content_reason,incident,escalation,AutoMod,AutoModCommands
+from automod import content_reason,incident,escalation,AutoMod,AutoModCommands,policy_count,protected
+import discord
 from types import SimpleNamespace
 class AutoModTest(unittest.TestCase):
     def test_filters(self):
@@ -25,6 +26,32 @@ class AutoModTest(unittest.TestCase):
         self.assertEqual(incident(s,1,2,3,6,"Message flood",140)[1],1)
         self.assertEqual([escalation(x) for x in (1,2,3,5)],[0,0,1,5])
         s.db.close()
+    def test_three_strike_policy_isolated_and_nonretroactive(self):
+        s=Store(":memory:")
+        incident(s,1,2,3,4,"Message flood",100)
+        self.assertFalse(s.config(1)["ban_after_3"])
+        cfg={"ban_after_3":True,"automod_ban_start":120000}
+        for msg,t in [(5,140),(6,180),(7,220)]:
+            incident(s,1,2,3,msg,"Message flood",t)
+        self.assertEqual(policy_count(s,1,2,cfg,220),3)
+        self.assertEqual(policy_count(s,2,2,cfg,220),0)
+        self.assertEqual(policy_count(s,1,2,{"ban_after_3":True,"automod_ban_start":200000},220),1)
+        s.run("UPDATE automod_incidents SET dismissed=1 WHERE guild=1 AND message=6")
+        self.assertEqual(policy_count(s,1,2,cfg,220),2)
+        s.run("UPDATE automod_incidents SET action='banned' WHERE guild=1 AND message=7")
+        self.assertEqual(policy_count(s,1,2,cfg,220),0)
+        self.assertEqual(policy_count(s,1,2,cfg,220+86401),0)
+        s.update(1,{"ban_after_3":True})
+        self.assertGreater(s.config(1)["automod_ban_start"],0)
+        s.update(1,{"ban_after_3":False})
+        self.assertEqual(s.config(1)["automod_ban_start"],0)
+        s.db.close()
+    def test_protect_staff(self):
+        m=SimpleNamespace(bot=False,id=2,guild=SimpleNamespace(owner_id=1),guild_permissions=discord.Permissions.none())
+        self.assertFalse(protected(m))
+        m.guild_permissions=discord.Permissions(moderate_members=True)
+        self.assertTrue(protected(m))
+
     def test_flood_and_repetition(self):
         s=Store(":memory:")
         a=AutoMod(SimpleNamespace())
