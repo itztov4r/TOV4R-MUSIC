@@ -55,14 +55,12 @@ class TicketPremium(commands.Cog):
     @app_commands.describe(staff_role="Dedicated ticket staff role, or leave empty to reuse/create one",category="Private ticket category, or leave empty to reuse/create one",confirm="True applies the preview; False makes no changes")
     async def ticket_setup(self,i:discord.Interaction,staff_role:discord.Role|None=None,category:discord.CategoryChannel|None=None,confirm:bool=False):
         guild=i.guild
-        if guild is None or (i.user.id!=guild.owner_id and not i.permissions.administrator):
-            return await reply(i,"Server owner or Administrator only.")
+        if guild is None or i.user.id!=guild.owner_id:
+            return await reply(i,"Server owner only.")
         await i.response.defer(ephemeral=True)
         async with self.bot.locks[('setup',guild.id)]:
             if i.user.id!=guild.owner_id:
-                member=await guild.fetch_member(i.user.id)
-                if not member.guild_permissions.administrator:
-                    return await reply(i,"Administrator permission required.")
+                return await reply(i,"Server owner only.")
             store=self.bot.store
             cfg=store.config(guild.id)
             def dedicated(role):

@@ -64,11 +64,28 @@ def safe_role(role, guild):
     return (not role.is_default() and not role.managed and guild.me is not None
             and role < guild.me.top_role and not any(getattr(role.permissions,k,False) for k in dangerous))
 
+def server_owner(guild,user):
+    return guild is not None and user is not None and guild.owner_id==user.id
+
+class OwnerCommandTree(app_commands.CommandTree):
+    async def interaction_check(self,interaction):
+        if server_owner(interaction.guild,interaction.user):
+            return True
+        if interaction.type==discord.InteractionType.autocomplete:
+            await interaction.response.autocomplete([])
+        else:
+            await reply(interaction,"🔒 Server owner only • Ghir mol serveur y9der ydir had commande.")
+        return False
+
+async def owner_prefix_check(ctx):
+    return server_owner(ctx.guild,ctx.author)
+
 class Community(commands.Bot):
     def __init__(self, store=None):
         intents=discord.Intents.default(); intents.members=True; intents.message_content=True; intents.moderation=True
         super().__init__(command_prefix=".", case_insensitive=True, intents=intents,
-                         allowed_mentions=discord.AllowedMentions.none())
+                         allowed_mentions=discord.AllowedMentions.none(),tree_cls=OwnerCommandTree)
+        self.add_check(owner_prefix_check)
         self.store=store or Store(os.getenv('DATABASE_PATH','data/community.db'))
         self.locks=collections.defaultdict(asyncio.Lock)
         self.spam=collections.defaultdict(collections.deque)
@@ -344,7 +361,8 @@ class Community(commands.Bot):
         cfg=self.store.config(message.guild.id)
         if await self.automod.handle(message): return
         if message.content.startswith('.'):
-            await self.process_commands(message)
+            if server_owner(message.guild,message.author):
+                await self.process_commands(message)
             return
         if cfg['levels']:
             # Do not include private support conversations in activity counters.
@@ -838,15 +856,13 @@ class Features(commands.Cog):
             '/server private_channel (admin confirmation before edits)\n'
             f'**Dashboard**\n{t("dashboard_help")}'),ephemeral=True)
     @app_commands.guild_only()
-    @app_commands.command(description='Configure all TOV4R modules (server owner or Administrator)')
+    @app_commands.command(description='Configure all TOV4R modules (server owner only)')
     @app_commands.choices(language=[app_commands.Choice(name='English',value='en'),app_commands.Choice(name='Français',value='fr'),app_commands.Choice(name='Darija',value='darija')],theme=[app_commands.Choice(name=x.title(),value=x) for x in ('ruby','ocean','violet','emerald')])
     async def setup(self,i:discord.Interaction,language:str|None=None,theme:str|None=None,welcome_message:app_commands.Range[str,1,1500]|None=None,voice_xp:bool|None=None,security:bool|None=None,levels:bool|None=None,antispam:bool|None=None,anti_invites:bool|None=None,goodbye:bool|None=None,anti_links:bool|None=None,blocked_words:app_commands.Range[str,1,1500]|None=None,progressive:bool|None=None,ban_after_3:bool|None=None):
-        if i.user.id!=i.guild.owner_id and not i.permissions.administrator: raise ValueError('Server owner or Administrator only.')
+        if not server_owner(i.guild,i.user): raise ValueError('Server owner only.')
         await i.response.defer(ephemeral=True)
         async with self.bot.locks[('setup',i.guild_id)]:
-            if i.user.id!=i.guild.owner_id:
-                member=await i.guild.fetch_member(i.user.id)
-                if not member.guild_permissions.administrator: raise ValueError('Administrator permission required.')
+            if not server_owner(i.guild,i.user): raise ValueError('Server owner only.')
             changes={k:v for k,v in [('language',language),('welcome_theme',theme),('welcome_text',welcome_message),('voice_xp',voice_xp),('levels',levels),('antispam',antispam),('anti_invites',anti_invites),('goodbye_enabled',goodbye),('anti_links',anti_links),('blocked_words', '' if blocked_words=='clear' else blocked_words),('automod_progressive',progressive),('ban_after_3',ban_after_3)] if v is not None}
             if ban_after_3 is True and (not i.guild.me or not i.guild.me.guild_permissions.ban_members):
                 raise ValueError('Enable Ban Members on the bot role before enabling ban_after_3.')
