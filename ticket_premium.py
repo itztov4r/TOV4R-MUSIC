@@ -1,5 +1,6 @@
 """Guild-scoped ticket tools; no automatic access to private report tickets."""
 import re
+import json
 import time
 import discord
 from discord import app_commands
@@ -47,6 +48,78 @@ class TicketPremium(commands.Cog):
         elif isinstance(original,app_commands.CheckFailure): await reply(i,"Permission required.")
         elif isinstance(original,discord.HTTPException): await reply(i,"Discord rejected the action; check bot permissions.")
         else: await reply(i,"Ticket action failed; check bot logs.")
+
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.command(description="Configure only tickets; preview first, no existing channels or roles edited")
+    @app_commands.describe(staff_role="Dedicated ticket staff role, or leave empty to reuse/create one",category="Private ticket category, or leave empty to reuse/create one",confirm="True applies the preview; False makes no changes")
+    async def ticket_setup(self,i:discord.Interaction,staff_role:discord.Role|None=None,category:discord.CategoryChannel|None=None,confirm:bool=False):
+        guild=i.guild
+        if guild is None or (i.user.id!=guild.owner_id and not i.permissions.administrator):
+            return await reply(i,"Server owner or Administrator only.")
+        await i.response.defer(ephemeral=True)
+        async with self.bot.locks[('setup',guild.id)]:
+            if i.user.id!=guild.owner_id:
+                member=await guild.fetch_member(i.user.id)
+                if not member.guild_permissions.administrator:
+                    return await reply(i,"Administrator permission required.")
+            store=self.bot.store
+            cfg=store.config(guild.id)
+            def dedicated(role):
+                if role is None or role.is_default() or role.managed or role.id==cfg['autorole']:
+                    return False
+                if store.one("SELECT 1 FROM template_items WHERE guild=? AND discord_id=? AND kind='role' AND NOT (template='__staff_setup__' AND item_key='support')",(guild.id,role.id)):
+                    return False
+                for table in ('role_panels','community_role_menus'):
+                    for row in store.all(f'SELECT roles FROM {table} WHERE guild=?',(guild.id,)):
+                        if any(int(item[0])==role.id for item in json.loads(row['roles'])):
+                            return False
+                return True
+            current=guild.get_role(cfg['support_role'])
+            role=staff_role if staff_role is not None else current
+            if staff_role is not None and (not dedicated(staff_role) or (staff_role!=current and staff_role.permissions.value!=0)):
+                return await reply(i,"Choose a dedicated, non-self-assignable staff role with no server-wide permissions.")
+            if not dedicated(role):
+                role=None
+            def private(cat):
+                return isinstance(cat,discord.CategoryChannel) and cat.overwrites_for(guild.default_role).view_channel is False
+            cat=category if category is not None else guild.get_channel(cfg['ticket_category'])
+            if category is not None and not private(category):
+                return await reply(i,"Choose a private category with View Channel denied for @everyone. No permissions were changed.")
+            if not private(cat):
+                cat=None
+            changing_role=role is None or role.id!=cfg['support_role']
+            if changing_role and any(guild.get_channel(r['channel']) is not None for r in store.all('SELECT channel FROM tickets WHERE guild=?',(guild.id,))):
+                return await reply(i,"Existing ticket channels still exist. Keep the configured staff role or review those tickets manually before changing it. No changes made.")
+            details=("Staff: "+(role.name if role else "Create a new dedicated TOV4R Ticket Staff role")+
+                     "\nCategory: "+(cat.name if cat else "Create a new private TOV4R Tickets category")+
+                     "\nExisting channels, roles, permissions, ticket history and other modules stay unchanged."+
+                     "\nOnly members you trust should have the staff role. Discord administrators retain access.")
+            if not confirm:
+                return await reply(i,"Ticket setup preview — no changes made.\n"+details+"\nRun again with confirm: True and the same options to apply.")
+            me=guild.me
+            if me is None:
+                return await reply(i,"Bot membership unavailable. No changes made.")
+            needed=('manage_channels','manage_roles','view_channel','send_messages','embed_links','read_message_history')
+            missing=[p for p in needed if not getattr(me.guild_permissions,p)]
+            if missing:
+                return await reply(i,"Bot missing permissions: "+", ".join(missing)+". No changes made.")
+            if cat is not None and not cat.permissions_for(me).manage_channels:
+                return await reply(i,"Bot cannot manage channels in that category. No changes made.")
+            # Persist newly created IDs individually so a retry can reuse them.
+            if role is None:
+                role=await guild.create_role(name="TOV4R Ticket Staff",permissions=discord.Permissions.none(),mentionable=False,reason="TOV4R ticket-only setup")
+                store.update(guild.id,{'support_role':role.id})
+            if cat is None:
+                cat=await guild.create_category("TOV4R Tickets",overwrites={
+                    guild.default_role:discord.PermissionOverwrite(view_channel=False),
+                    me:discord.PermissionOverwrite(view_channel=True,manage_channels=True)
+                },reason="TOV4R ticket-only setup")
+                store.update(guild.id,{'ticket_category':cat.id})
+            store.update(guild.id,{'support_role':role.id,'ticket_category':cat.id})
+            await reply(i,"Ticket settings saved.\nStaff: "+role.name+"\nCategory: "+cat.name+
+                        "\nExisting ticket panel can now be tested. No existing channels or roles were edited."+
+                        ("" if cfg['tickets_enabled'] else "\nNew tickets are disabled in the existing configuration."))
 
     @app_commands.guild_only()
     @app_commands.command(description="Staff: add a guest to a support or partnership ticket")
