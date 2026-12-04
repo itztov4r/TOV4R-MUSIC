@@ -46,10 +46,18 @@ class AutoModTest(unittest.TestCase):
         s.update(1,{"ban_after_3":False})
         self.assertEqual(s.config(1)["automod_ban_start"],0)
         s.db.close()
-    def test_protect_staff(self):
-        m=SimpleNamespace(bot=False,id=2,guild=SimpleNamespace(owner_id=1),guild_permissions=discord.Permissions.none())
+    def test_only_owner_and_bots_are_exempt(self):
+        guild=SimpleNamespace(owner_id=1)
+        m=SimpleNamespace(bot=False,id=2,guild=guild,guild_permissions=discord.Permissions.none())
         self.assertFalse(protected(m))
-        m.guild_permissions=discord.Permissions(moderate_members=True)
+        for flag in ("administrator","manage_guild","manage_messages","manage_roles","moderate_members","ban_members","kick_members"):
+            m.guild_permissions=discord.Permissions(**{flag:True})
+            self.assertFalse(protected(m),flag)
+        m.id=1
+        self.assertTrue(protected(m))
+        guild.owner_id=3
+        self.assertFalse(protected(m))
+        m.bot=True
         self.assertTrue(protected(m))
 
     def test_flood_and_repetition(self):

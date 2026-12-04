@@ -44,8 +44,9 @@ def policy_count(store,guild,user,cfg,now):
     return row["n"]
 
 def protected(member):
-    p=member.guild_permissions
-    return member.bot or member.id==member.guild.owner_id or any(getattr(p,k,False) for k in ("administrator","manage_guild","manage_messages","manage_roles","moderate_members","ban_members","kick_members"))
+    # All human members, including administrators and moderators, follow the
+    # configured filters. Only the current guild owner is exempt.
+    return member.bot or member.id==member.guild.owner_id
 
 def warning_text(lang,server,reason,iid,count,ban_mode,action):
     if lang=="fr":
@@ -82,6 +83,7 @@ class AutoMod:
         reason=self.reason(message,cfg,edited)
         if not reason: return False
         async with self.bot.locks[("automod",guild.id,member.id)]:
+            if protected(member): return False
             try: await message.delete()
             except discord.NotFound: return True
             except discord.HTTPException:
@@ -116,7 +118,7 @@ class AutoMod:
                 except discord.HTTPException: action="removed; ban refused"
             elif not cfg["ban_after_3"]:
                 mins=escalation(count) if cfg["automod_progressive"] and reason in ("Message flood","Repeated messages","Mass mentions") else 0
-                if mins and guild.me and guild.me.guild_permissions.moderate_members and member.top_role<guild.me.top_role and not member.is_timed_out():
+                if mins and not protected(member) and not member.guild_permissions.administrator and guild.me and guild.me.guild_permissions.moderate_members and member.top_role<guild.me.top_role and not member.is_timed_out():
                     try:
                         await member.timeout(timedelta(minutes=mins),reason=f"TOV4R AutoMod case {iid}: {reason}")
                         action=f"timeout {mins} min"
