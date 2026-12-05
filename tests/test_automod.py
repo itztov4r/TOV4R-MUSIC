@@ -13,7 +13,11 @@ class AutoModTest(unittest.TestCase):
         cfg["blocked_words"]="blocked"
         self.assertEqual(content_reason(cfg,"BLOCKED"),"Blocked word")
         cfg["security_enabled"]=True
-        self.assertEqual(content_reason(cfg,"hello",8),"Mass mentions")
+        self.assertIsNone(content_reason(cfg,"hello",8))
+        self.assertIsNone(content_reason(cfg,"@everyone / @here",0,True))
+        self.assertEqual(content_reason(cfg,"hello",12),"Mass mentions")
+        self.assertIsNone(content_reason(cfg,"unblocked"))
+        self.assertEqual(content_reason(cfg,"(blocked)!"),"Blocked word")
         s.db.close()
     def test_scope_cooldown_dismissal(self):
         s=Store(":memory:")
@@ -60,12 +64,44 @@ class AutoModTest(unittest.TestCase):
         m.bot=True
         self.assertTrue(protected(m))
 
+    def test_six_real_broadcast_messages_within_minute(self):
+        s=Store(":memory:")
+        cfg=s.config(1)
+        cfg["security_enabled"]=True
+        cfg["antispam"]=False
+        a=AutoMod(SimpleNamespace())
+        m=SimpleNamespace(guild=SimpleNamespace(id=1),author=SimpleNamespace(id=2),content="@everyone @here",raw_mentions=[],raw_role_mentions=[],mention_everyone=True,id=100)
+        for t in range(5):
+            m.id=100+t
+            self.assertIsNone(a.reason(m,cfg,now=t*8))
+        self.assertIsNone(a.reason(m,cfg,edited=True,now=35))
+        self.assertIsNone(a.reason(m,cfg,now=36)) # duplicate delivery
+        m.id=105
+        self.assertEqual(a.reason(m,cfg,now=40),"Mass mentions")
+        m.id=106
+        self.assertIsNone(a.reason(m,cfg,now=101))
+        m.guild.id=2
+        self.assertIsNone(a.reason(m,cfg,now=102))
+        a.prune(now=170)
+        self.assertFalse(a.pings)
+        s.db.close()
+    def test_flood_threshold(self):
+        s=Store(":memory:")
+        a=AutoMod(SimpleNamespace())
+        m=SimpleNamespace(guild=SimpleNamespace(id=1),author=SimpleNamespace(id=2),content="",raw_mentions=[],raw_role_mentions=[],mention_everyone=False)
+        for t in range(14):
+            m.content=str(t)
+            self.assertIsNone(a.reason(m,s.config(1),now=t/2))
+        m.content="14"
+        self.assertEqual(a.reason(m,s.config(1),now=7),"Message flood")
+        s.db.close()
+
     def test_flood_and_repetition(self):
         s=Store(":memory:")
         a=AutoMod(SimpleNamespace())
         m=SimpleNamespace(guild=SimpleNamespace(id=1),author=SimpleNamespace(id=2),content="Repeated long message",raw_mentions=[],raw_role_mentions=[],mention_everyone=False)
-        for t in range(3): self.assertIsNone(a.reason(m,s.config(1),now=t))
-        self.assertEqual(a.reason(m,s.config(1),now=3),"Repeated messages")
-        self.assertIsNone(a.reason(m,s.config(1),edited=True,now=4))
+        for t in range(5): self.assertIsNone(a.reason(m,s.config(1),now=t))
+        self.assertEqual(a.reason(m,s.config(1),now=5),"Repeated messages")
+        self.assertIsNone(a.reason(m,s.config(1),edited=True,now=6))
         self.assertEqual({c.name for c in AutoModCommands.__cog_app_commands__},{"mod_history","mod_dismiss"})
         s.db.close()

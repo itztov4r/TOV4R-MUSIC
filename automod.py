@@ -12,13 +12,22 @@ from verification_gate import public_access
 log=logging.getLogger("tov4r.automod")
 WINDOW=86400
 RETENTION=30*WINDOW
+PING_WINDOW=60
+PING_LIMIT=6
+MENTION_LIMIT=12
+FLOOD_LIMIT=15
+REPEAT_LIMIT=6
+SPAM_WINDOW=10
 INVITE=re.compile(r"(?:discord\.gg/|discord(?:app)?\.com/invite/)",re.I)
 LINK=re.compile(r"(?:https?://|www\.)\S+",re.I)
 
 def content_reason(cfg,text,mentions=0,mass=False):
     words=[w.strip().casefold() for w in cfg["blocked_words"].split(",") if w.strip()]
-    if cfg["security_enabled"] and (mentions>=8 or mass): return "Mass mentions"
-    if any(w in text.casefold() for w in words): return "Blocked word"
+    # Only actual repeated broadcast messages trigger the everyone/here filter.
+    # A single broadcast, including explanations of the rules, is not a strike.
+    if cfg["security_enabled"] and mentions>=MENTION_LIMIT: return "Mass mentions"
+    folded=text.casefold()
+    if any(re.search(r"(?<!\w)"+re.escape(w)+r"(?!\w)",folded) for w in words): return "Blocked word"
     if cfg["anti_invites"] and INVITE.search(text): return "Discord invite"
     if cfg["anti_links"] and LINK.search(text): return "External link"
     return None
@@ -59,22 +68,34 @@ class AutoMod:
     def __init__(self,bot):
         self.bot=bot
         self.samples=defaultdict(deque)
+        self.pings=defaultdict(deque)
     def prune(self,now=None):
         now=time.monotonic() if now is None else now
         for k,q in list(self.samples.items()):
             if not q or now-q[-1][0]>30: self.samples.pop(k,None)
+        for k,q in list(self.pings.items()):
+            if not q or now-q[-1][0]>PING_WINDOW: self.pings.pop(k,None)
     def reason(self,message,cfg,edited=False,now=None):
-        reason=content_reason(cfg,message.content,len(set(message.raw_mentions))+len(set(message.raw_role_mentions)),message.mention_everyone)
-        if reason or edited or not cfg["antispam"]: return reason
         now=time.monotonic() if now is None else now
-        q=self.samples[(message.guild.id,message.author.id)]
+        key=(message.guild.id,message.author.id)
+        reason=content_reason(cfg,message.content,len(set(message.raw_mentions))+len(set(message.raw_role_mentions)),message.mention_everyone)
+        if cfg["security_enabled"] and message.mention_everyone and not edited:
+            # Discord counts a broadcast per message, not each literal token.
+            # Edits do not generate a new broadcast strike.
+            p=self.pings[key]
+            while p and now-p[0][0]>PING_WINDOW: p.popleft()
+            if all(mid!=message.id for _,mid in p): p.append((now,message.id))
+            while len(p)>PING_LIMIT: p.popleft()
+            if len(p)>=PING_LIMIT: return "Mass mentions"
+        if reason or edited or not cfg["antispam"]: return reason
+        q=self.samples[key]
         # Compare in memory only, using process-local hashes; no stored content.
         normalized=" ".join(message.content.casefold().split())
         fingerprint=hash(normalized) if len(normalized)>=12 else None
         q.append((now,fingerprint))
-        while q and now-q[0][0]>10: q.popleft()
-        if len(q)>=8: return "Message flood"
-        if fingerprint is not None and sum(h==fingerprint for _,h in q)>=4: return "Repeated messages"
+        while q and now-q[0][0]>SPAM_WINDOW: q.popleft()
+        if len(q)>=FLOOD_LIMIT: return "Message flood"
+        if fingerprint is not None and sum(h==fingerprint for _,h in q)>=REPEAT_LIMIT: return "Repeated messages"
         return None
     async def handle(self,message,edited=False):
         member=message.author; guild=message.guild
