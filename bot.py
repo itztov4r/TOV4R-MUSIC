@@ -4,6 +4,7 @@ import math
 import ipaddress
 import re
 import struct
+import unicodedata
 import logging
 import os
 import random
@@ -13,6 +14,8 @@ import tempfile
 import sqlite3
 import time
 import shutil
+from pathlib import Path
+from contextlib import contextmanager
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional
@@ -31,7 +34,7 @@ GUILD_ID = os.getenv('GUILD_ID', '').strip()
 COLOR = 0xED2446
 FFMPEG = os.getenv('FFMPEG_PATH', 'ffmpeg')
 MAX_QUEUE = 80
-MAX_PLAYLIST_IMPORT = min(50, int(os.getenv("PLAYLIST_IMPORT_LIMIT", "30")))
+MAX_PLAYLIST_IMPORT = max(1, min(50, int(os.getenv("PLAYLIST_IMPORT_LIMIT", "30"))))
 SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID", "").strip()
 SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET", "").strip()
 SPOTIFY_REFRESH_TOKEN = os.getenv("SPOTIFY_REFRESH_TOKEN", "").strip()
@@ -39,11 +42,17 @@ OWNER_ID = int(os.getenv('OWNER_ID', '0') or '0')
 DJ_PRICE = os.getenv('DJ_PRICE', 'Prix à demander au propriétaire')
 DB_PATH = os.getenv('DJ_DB_PATH', 'dj_access.sqlite3')
 
+@contextmanager
 def open_db():
-    conn = sqlite3.connect(DB_PATH, timeout=15)
-    conn.execute('CREATE TABLE IF NOT EXISTS dj_access (user_id INTEGER PRIMARY KEY, expires_at INTEGER NOT NULL)')
-    conn.commit()
-    return conn
+    path = Path(DB_PATH).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=15)
+    try:
+        conn.execute('CREATE TABLE IF NOT EXISTS dj_access (user_id INTEGER PRIMARY KEY, expires_at INTEGER NOT NULL)')
+        conn.commit()
+        yield conn
+    finally:
+        conn.close()
 
 def get_access(user_id: int) -> tuple[bool, int]:
     if OWNER_ID and user_id == OWNER_ID:
@@ -67,8 +76,41 @@ async def require_dj(interaction: discord.Interaction) -> bool:
     return True
 
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s | %(levelname)s | %(message)s')
+def redact(text: str) -> str:
+    text = str(text)
+    for secret in (TOKEN, SPOTIFY_CLIENT_SECRET, SPOTIFY_REFRESH_TOKEN):
+        if secret:
+            text = text.replace(secret, '[redacted]')
+    return re.sub(r'https?://[^\s<>]+', '[URL]', text)
+
+
+def public_error(error: Exception) -> str:
+    message = str(error)
+    if 'sign in to confirm' in message.lower() or 'not a bot' in message.lower():
+        return 'YouTube talab verification men serveur; had lien ma t9rach. Jarrab /testlink bach tchecki.'
+    return redact(message or type(error).__name__)[:350]
+
+
+class RedactingFormatter(logging.Formatter):
+    def format(self, record):
+        return redact(super().format(record))
+
+
+logging.basicConfig(level=logging.INFO)
+for handler in logging.getLogger().handlers:
+    handler.setFormatter(RedactingFormatter('%(asctime)s | %(levelname)s | %(message)s'))
 log = logging.getLogger('tov4r')
+
+
+class ExtractionLogger:
+    def debug(self, message):
+        pass
+
+    def warning(self, message):
+        log.warning('Extractor: %s', redact(message))
+
+    def error(self, message):
+        log.warning('Extractor: %s', redact(message))
 
 @dataclass
 class Track:
@@ -90,6 +132,9 @@ class MusicState:
     channel: Optional[discord.abc.Messageable] = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     idle_task: Optional[asyncio.Task] = None
+    connection_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    generation: int = 0
+    playback_id: int = 0
 
 states: dict[int, MusicState] = {}
 
@@ -116,14 +161,18 @@ def safe_url(url: str) -> bool:
     try:
         parsed = urlparse(url)
         host = (parsed.hostname or '').lower()
-        if parsed.scheme != 'https' or not host or host == 'localhost':
+        if (parsed.scheme != 'https' or not host or host.rstrip('.') == 'localhost'
+                or parsed.username is not None or parsed.password is not None):
             return False
+        # Accessing .port also rejects malformed/out-of-range port numbers.
+        _ = parsed.port
+        host = host.rstrip('.')
         if host.endswith(('.local', '.internal', '.localhost')):
             return False
         try:
             return ipaddress.ip_address(host).is_global
         except ValueError:
-            return True
+            return '.' in host and not re.fullmatch(r'[0-9.]+', host)
     except ValueError:
         return False
 
@@ -176,7 +225,14 @@ def extract_sync(query: str, search: bool = True, playlist: bool = False, limit:
         'playlistend': limit, 'default_search': 'auto', 'socket_timeout': 20,
         'retries': 2, 'ignoreerrors': playlist,
         'js_runtimes': {'node': {}},  # Node.js 22+ for YouTube JS challenges
+        'logger': ExtractionLogger(),
     }
+    provider_home = os.getenv('YOUTUBE_POT_SERVER_HOME', '').strip()
+    if provider_home:
+        opts['extractor_args'] = {
+            'youtube': {'player_client': ['mweb']},
+            'youtubepot-bgutilscript': {'server_home': [provider_home]},
+        }
     with yt_dlp.YoutubeDL(opts) as ydl:
         result = ydl.extract_info(query, download=False)
     if not result:
@@ -211,6 +267,30 @@ def info_to_track(info: dict, requester: str, search_fallback: str = '') -> Trac
     )
 
 
+def search_words(text: str) -> set[str]:
+    text = unicodedata.normalize('NFKD', text.casefold())
+    text = ''.join(c for c in text if not unicodedata.combining(c))
+    return set(re.findall(r'[^\W_]+', text, re.UNICODE)) - {'official', 'audio', 'video', 'lyrics'}
+
+
+def search_tracks_sync(text: str, requester: str) -> list[Track]:
+    """Search YouTube; never replace a YouTube request with another service."""
+    for prefix in ('ytsearch3:',):
+        try:
+            info = extract_sync(prefix + text, playlist=True, limit=3)
+            wanted = search_words(text)
+            entries = [item for item in list(info.get('entries') or [])[:3]
+                       if item and wanted <= search_words(
+                           str(item.get('title') or '') + ' ' + str(item.get('uploader') or ''))]
+            tracks = [info_to_track(item, requester, text) for item in entries]
+            tracks = [track for track in tracks if track]
+            if tracks:
+                return tracks
+        except Exception as exc:
+            log.warning('Search provider failed: %s (%s)', prefix, type(exc).__name__)
+    raise ValueError('Ma l9it ta resultat YouTube accessible. Jarrab lien direct ou /testlink.')
+
+
 def lookup_tracks_sync(text: str, requester: str, max_items: int) -> list[Track]:
     text = text.strip()
     if not text or len(text) > 1500:
@@ -231,11 +311,7 @@ def lookup_tracks_sync(text: str, requester: str, max_items: int) -> list[Track]
             else:
                 result = [info_to_track(info, requester)]
     else:
-        # Search several candidates, not only one, then retry at playback if needed.
-        info = extract_sync('ytsearch5:' + text, playlist=True, limit=5)
-        entries = list(info.get('entries') or [])
-        result = [info_to_track(entry, requester, text) for entry in entries if entry]
-        result = [next((item for item in result if item), None)]
+        result = search_tracks_sync(text, requester)[:1]
     return [item for item in result if item][:max_items]
 
 
@@ -255,30 +331,13 @@ async def find_track(text: str, requester: str) -> Track:
 
 
 def resolve_audio_sync(track: Track) -> dict:
-    """Resolve audio freshly, or accept a direct public HTTPS audio/stream URL."""
+    """Resolve exactly this track; candidate retries happen after audio preflight."""
     if direct_audio_url(track.page_url):
         return {'url': track.page_url, 'title': track.title, 'http_headers': {}}
-    try:
-        info = extract_sync(track.page_url, playlist=False)
-        if info.get('url') and isinstance(info['url'], str):
-            return info
-    except Exception as exc:
-        if not track.search_fallback:
-            raise
-        log.warning('First search result unavailable: %s', type(exc).__name__)
-    if track.search_fallback:
-        candidates = extract_sync('ytsearch5:' + track.search_fallback, playlist=True, limit=5)
-        for item in list(candidates.get('entries') or [])[:5]:
-            candidate = info_to_track(item, track.requester)
-            if not candidate:
-                continue
-            try:
-                info = extract_sync(candidate.page_url, playlist=False)
-                if info.get('url'):
-                    return info
-            except Exception:
-                continue
-    raise ValueError('No playable audio from source; may be restricted or blocked.')
+    info = extract_sync(track.page_url, playlist=False)
+    if not isinstance(info.get('url'), str) or not info['url']:
+        raise ValueError('Source ma 3tat ta audio accessible.')
+    return info
 
 
 # Spotify links: metadata-only, official authenticated API; no Spotify streaming.
@@ -424,7 +483,7 @@ def probe_stream_sync(info: dict) -> tuple[bool, str]:
     return False, f'FFmpeg produced {decoded} bytes PCM. {ffmpeg_problem(error_text, proc.returncode)}'
 
 
-def playable_audio_sync(track: Track) -> tuple[dict, str]:
+def probe_track_audio_sync(track: Track) -> tuple[dict, str]:
     """Preflight audio on the hosting machine before telling Discord 'now playing'.
 
     When a selected media format fails, try up to two alternate public audio
@@ -467,6 +526,40 @@ def playable_audio_sync(track: Track) -> tuple[dict, str]:
     return {}, message
 
 
+def playable_audio_sync(track: Track) -> tuple[dict, str]:
+    """Try independent search results when extraction OR audio decoding fails.
+
+    Explicit URLs stay on the requested recording; only name searches retry
+    candidates. Update displayed metadata only after a candidate decodes.
+    """
+    try:
+        info, message = probe_track_audio_sync(track)
+        if info:
+            return info, message
+    except Exception as exc:
+        message = public_error(exc)
+    if not track.search_fallback:
+        return {}, message
+    try:
+        candidates = search_tracks_sync(track.search_fallback, track.requester)
+    except Exception as exc:
+        return {}, public_error(exc)
+    for candidate in candidates:
+        if candidate.page_url == track.page_url:
+            continue
+        try:
+            info, message = probe_track_audio_sync(candidate)
+            if info:
+                track.title = str(info.get('title') or candidate.title)[:180]
+                track.page_url = candidate.page_url
+                track.duration = int(info.get('duration') or candidate.duration)
+                track.thumbnail = str(info.get('thumbnail') or candidate.thumbnail)
+                return info, message
+        except Exception as exc:
+            message = public_error(exc)
+    return {}, message
+
+
 class MonitoredFFmpegAudio(discord.FFmpegPCMAudio):
     """Track decoded PCM bytes, so Now Playing cannot mask FFmpeg failures."""
     def __init__(self, *args, **kwargs):
@@ -479,7 +572,40 @@ class MonitoredFFmpegAudio(discord.FFmpegPCMAudio):
         return data
 
 
-async def ensure_voice(interaction: discord.Interaction) -> Optional[MusicState]:
+async def respond(interaction: discord.Interaction, *args, **kwargs):
+    """Reply through the webhook after a slow operation has been deferred."""
+    if interaction.response.is_done():
+        return await interaction.followup.send(*args, **kwargs)
+    return await interaction.response.send_message(*args, **kwargs)
+
+
+def invalidate_playback(st: MusicState):
+    """Invalidate callbacks and lookups that were started before stop/leave/test."""
+    st.generation += 1
+    st.playback_id += 1
+    st.current = None
+    st.skip_requested = True
+    if st.idle_task:
+        st.idle_task.cancel()
+        st.idle_task = None
+
+
+def enqueue_tracks(st: MusicState, tracks: list[Track], generation: int,
+                   *, priority: bool = False) -> list[Track]:
+    # No awaits: concurrent requests cannot overfill the queue after extraction.
+    if generation != st.generation or not st.voice or not st.voice.is_connected():
+        raise ValueError('La demande a été annulée après stop/déconnexion.')
+    accepted = tracks[:max(0, MAX_QUEUE - len(st.queue))]
+    if not accepted:
+        raise ValueError('Queue 3amra (80 max).')
+    if priority:
+        st.queue.extendleft(reversed(accepted))
+    else:
+        st.queue.extend(accepted)
+    return accepted
+
+
+async def ensure_voice(interaction: discord.Interaction, *, ephemeral: bool = False) -> Optional[MusicState]:
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         await interaction.response.send_message('⛔ Had lcommande katkhdem ghir f server.', ephemeral=True)
         return None
@@ -488,20 +614,31 @@ async def ensure_voice(interaction: discord.Interaction) -> Optional[MusicState]
         await interaction.response.send_message('🔊 Dkhol l chi salon vocal louwel!', ephemeral=True)
         return None
     st = state_for(interaction.guild.id)
+    # Discord requires an initial response within three seconds; voice joining
+    # can take 25 seconds. Defer before the first network operation.
+    await interaction.response.defer(thinking=True, ephemeral=ephemeral)
     try:
-        if interaction.guild.voice_client:
-            st.voice = interaction.guild.voice_client
-            if st.voice.channel != ch:
-                # Prevent remote control from a different voice channel.
-                await interaction.response.send_message('⛔ Khassk tkoun f nafs salon vocal m3a bot.', ephemeral=True)
-                return None
-        else:
-            st.voice = await ch.connect(timeout=25, reconnect=True)
+        async with st.connection_lock:
+            voice = interaction.guild.voice_client
+            if voice and not voice.is_connected():
+                await voice.disconnect(force=True)
+                invalidate_playback(st)
+                voice = None
+            if voice:
+                st.voice = voice
+                if voice.channel != ch:
+                    await respond(interaction, '⛔ Khassk tkoun f nafs salon vocal m3a bot.', ephemeral=True)
+                    return None
+            else:
+                st.voice = await ch.connect(timeout=25, reconnect=True)
     except (discord.DiscordException, asyncio.TimeoutError) as exc:
-        log.warning('Voice join failed: %s', exc)
-        await interaction.response.send_message('❌ Ma9drtch ndkhol vocal. Chof Connect/Speak permissions.', ephemeral=True)
+        log.warning('Voice join failed: %s', type(exc).__name__)
+        await respond(interaction, '❌ Ma9drtch ndkhol vocal. Chof Connect/Speak permissions.', ephemeral=True)
         return None
     st.channel = interaction.channel
+    if st.idle_task:
+        st.idle_task.cancel()
+    st.idle_task = asyncio.create_task(idle_disconnect(interaction.guild.id))
     return st
 
 async def member_state(interaction: discord.Interaction) -> Optional[MusicState]:
@@ -520,7 +657,11 @@ async def idle_disconnect(guild_id: int):
     try:
         await asyncio.sleep(180)
         st = state_for(guild_id)
-        if not st.current and not st.queue and st.voice and st.voice.is_connected():
+        if (not st.current and not st.queue and st.voice and st.voice.is_connected()
+                and not st.voice.is_playing() and not st.voice.is_paused()):
+            # Do not cancel this task itself while it is disconnecting.
+            st.idle_task = None
+            invalidate_playback(st)
             await st.voice.disconnect()
             st.voice = None
     except asyncio.CancelledError:
@@ -529,6 +670,8 @@ async def idle_disconnect(guild_id: int):
 async def advance(guild_id: int):
     st = state_for(guild_id)
     async with st.lock:
+        if st.voice and (st.voice.is_playing() or st.voice.is_paused()):
+            return
         if st.idle_task:
             st.idle_task.cancel()
             st.idle_task = None
@@ -543,6 +686,9 @@ async def advance(guild_id: int):
             return
         st.skip_requested = False
         st.current = next_track
+        generation = st.generation
+        st.playback_id += 1
+        playback_id = st.playback_id
         if not st.voice or not st.voice.is_connected():
             st.current = None
             st.queue.clear()
@@ -550,6 +696,9 @@ async def advance(guild_id: int):
         try:
             # Refresh stream URLs at actual playback time to avoid expired URLs.
             info, diagnostic = await asyncio.to_thread(playable_audio_sync, next_track)
+            if (generation != st.generation or playback_id != st.playback_id
+                    or not st.voice or not st.voice.is_connected()):
+                return
             if not info:
                 # A playback error is not the same thing as a song not existing.
                 raise ValueError(diagnostic)
@@ -571,6 +720,14 @@ async def advance(guild_id: int):
                 raise
             audio = discord.PCMVolumeTransformer(monitored_audio, volume=st.volume)
             loop = asyncio.get_running_loop()
+            async def finished(failed: bool):
+                if generation != st.generation or playback_id != st.playback_id:
+                    return
+                if failed:
+                    # Never loop a failed stream forever.
+                    st.current = None
+                await advance(guild_id)
+
             def after_play(error):
                 # The audio player calls this once the FFmpeg source has stopped.
                 try:
@@ -581,6 +738,11 @@ async def advance(guild_id: int):
                 finally:
                     ffmpeg_stderr.close()
                 pcm_seconds = monitored_audio.pcm_bytes / 192000
+                if generation != st.generation or playback_id != st.playback_id:
+                    return
+                if st.skip_requested:
+                    asyncio.run_coroutine_threadsafe(finished(False), loop)
+                    return
                 if error or monitored_audio.pcm_bytes < 96000:
                     reason = ffmpeg_problem(stderr_text, 0)
                     log.warning('STREAM FAILED: guild=%s pcm=%.2fs reason=%s player_error=%s',
@@ -595,8 +757,13 @@ async def advance(guild_id: int):
                 else:
                     log.info('STREAM FINISHED: guild=%s title=%r decoded=%.1fs',
                              guild_id, next_track.title[:80], pcm_seconds)
-                asyncio.run_coroutine_threadsafe(advance(guild_id), loop)
-            st.voice.play(audio, after=after_play)
+                asyncio.run_coroutine_threadsafe(finished(bool(error) or monitored_audio.pcm_bytes < 96000), loop)
+            try:
+                st.voice.play(audio, after=after_play)
+            except Exception:
+                audio.cleanup()
+                ffmpeg_stderr.close()
+                raise
             if st.channel:
                 try:
                     e = embed('DABA KATTSMA3', f'**[{next_track.title}]({next_track.page_url})**\n⏱️ `{duration(next_track.duration)}` • 🎤 `{next_track.requester}`')
@@ -606,18 +773,18 @@ async def advance(guild_id: int):
                 except discord.HTTPException:
                     pass
         except Exception as exc:
-            log.warning('Cannot play %s: %s', next_track.title, exc)
+            if generation != st.generation:
+                return
+            log.warning('Playback failed: guild=%s error=%s', guild_id, type(exc).__name__)
             st.current = None
             if st.channel:
                 try:
                     # A short, sanitized diagnosis is much more useful than 'not found'.
-                    reason = str(exc)
-                    if 'http' in reason.lower() and '://' in reason:
-                        reason = 'Lien non disponible pour le serveur.'
+                    reason = public_error(exc)
                     await st.channel.send(embed=embed('SOURCE MA KHEDMATCH',
                         '❌ Had source ma qdrach yqraha serveur.\n'
                         f'**Cause:** {reason[:160]}\n'
-                        '⚠️ HTTP 403 kay3ni source rafdat l acces; ma kaynch fix garanti.\n'
+                        '💡 `/testlink` kaychof wach nafs lien YouTube accessible.\n'
                         'Ghadi njarrbo li mn b3dha.'))
                 except discord.HTTPException:
                     pass
@@ -648,6 +815,13 @@ async def do_skip(interaction: discord.Interaction):
         st.skip_requested = True
         st.voice.stop()
         await interaction.response.send_message(embed=embed('NEXT', '⏭️ Dzna lghnya!'))
+    elif st.current and st.lock.locked():
+        # Skip can also cancel a source while yt-dlp/FFmpeg is preparing it.
+        st.playback_id += 1
+        st.current = None
+        st.skip_requested = True
+        asyncio.create_task(advance(interaction.guild.id))
+        await interaction.response.send_message(embed=embed('NEXT', '⏭️ Dzna lghnya li katwjed!'))
     else:
         await interaction.response.send_message('Ma kayn walo bach tskipih.', ephemeral=True)
 
@@ -700,8 +874,32 @@ intents = discord.Intents.default()
 intents.voice_states = True
 bot = Tov4rBot(command_prefix='!', intents=intents, help_command=None)
 
+_youtube_probe_started = False
+
+
+async def youtube_startup_probe():
+    import sys
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, str(Path(__file__).with_name('source_probe.py')),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=90)
+            log.info('YOUTUBE SOURCE PROBE: %s', stdout.decode('utf-8', 'replace')[:1200])
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            log.warning('YOUTUBE SOURCE PROBE: timeout')
+    except OSError as exc:
+        log.warning('YOUTUBE SOURCE PROBE: %s', type(exc).__name__)
+
+
 @bot.event
 async def on_ready():
+    global _youtube_probe_started
+    if os.getenv('YOUTUBE_PROBE_URL') and not _youtube_probe_started:
+        _youtube_probe_started = True
+        asyncio.create_task(youtube_startup_probe())
     await bot.change_presence(activity=discord.Activity(type=discord.ActivityType.listening, name='/sma3 • TOV4R MUSIC'))
     log.info('Online as %s', bot.user)
     log.info('SERVERS CONNECTED: %d | IDs: %s', len(bot.guilds), ', '.join(str(g.id) for g in bot.guilds) or '(none)')
@@ -712,7 +910,20 @@ async def on_guild_join(guild: discord.Guild):
 
 @bot.event
 async def on_guild_remove(guild: discord.Guild):
+    st = states.pop(guild.id, None)
+    if st:
+        invalidate_playback(st)
     log.info('LEFT SERVER: %s | ID: %s', guild.name, guild.id)
+
+
+@bot.event
+async def on_voice_state_update(member, before, after):
+    if bot.user and member.id == bot.user.id and before.channel and after.channel is None:
+        st = state_for(member.guild.id)
+        invalidate_playback(st)
+        st.queue.clear()
+        st.loop = False
+        st.voice = None
 
 @bot.tree.command(name='ping', description='✅ TOV4R MUSIC: verifier que le bot repond dans ce serveur')
 async def ping(interaction: discord.Interaction):
@@ -729,7 +940,7 @@ async def ping(interaction: discord.Interaction):
 async def sma3(interaction: discord.Interaction, ghnya: str):
     st = await ensure_voice(interaction)
     if not st: return
-    await interaction.response.defer(thinking=True)
+    generation = st.generation
     if len(st.queue) >= MAX_QUEUE:
         await interaction.followup.send('📛 Queue 3amra (80 max).', ephemeral=True)
         return
@@ -737,11 +948,11 @@ async def sma3(interaction: discord.Interaction, ghnya: str):
         tracks = await find_tracks(ghnya, interaction.user.display_name, min(MAX_QUEUE - len(st.queue), MAX_PLAYLIST_IMPORT))
         if not tracks:
             raise ValueError('Ma l9it ta track public w playable f had link.')
+        tracks = enqueue_tracks(st, tracks, generation)
     except Exception as exc:
-        log.warning('Track lookup failed: %s', exc)
-        await interaction.followup.send(embed=embed('SOURCE NON DISPONIBLE', str(exc)[:350]), ephemeral=True)
+        log.warning('Track lookup failed: %s', type(exc).__name__)
+        await interaction.followup.send(embed=embed('SOURCE NON DISPONIBLE', public_error(exc)), ephemeral=True)
         return
-    st.queue.extend(tracks)
     detail = f'✅ **{len(tracks)}** track(s) tzado l Queue.\n🎵 **{tracks[0].title}**'
     if len(tracks) > 1: detail += f'\n📜 Playlist ({len(tracks)} titres) — `/list` bach tchouf lqueue.'
     await interaction.followup.send(embed=embed('TZADAT L QUEUE', detail))
@@ -760,17 +971,17 @@ async def sma3(interaction: discord.Interaction, ghnya: str):
 async def jaw(interaction: discord.Interaction, mood: app_commands.Choice[str]):
     st = await ensure_voice(interaction)
     if not st: return
-    await interaction.response.defer(thinking=True)
+    generation = st.generation
     if len(st.queue) >= MAX_QUEUE:
         await interaction.followup.send('Queue 3amra.', ephemeral=True)
         return
     try:
         track = await find_track(mood.value, interaction.user.display_name)
+        enqueue_tracks(st, [track], generation)
     except Exception as exc:
-        log.warning('Mood search failed: %s', exc)
+        log.warning('Mood search failed: %s', type(exc).__name__)
         await interaction.followup.send('❌ Mal9itch music l had jaw daba.', ephemeral=True)
         return
-    st.queue.append(track)
     await interaction.followup.send(embed=embed('JAW TOV4R', f'🔥 **{mood.name}**\n✅ Tzadat: **{track.title}**'))
     if not st.current and not st.lock.locked():
         asyncio.create_task(advance(interaction.guild.id))
@@ -793,11 +1004,11 @@ async def saf(interaction: discord.Interaction):
     if not st: return
     st.queue.clear()
     st.loop = False
-    st.skip_requested = True
+    invalidate_playback(st)
     if st.voice and (st.voice.is_playing() or st.voice.is_paused()):
         st.voice.stop()
-    else:
-        st.current = None
+    if st.voice and st.voice.is_connected():
+        st.idle_task = asyncio.create_task(idle_disconnect(interaction.guild.id))
     await interaction.response.send_message(embed=embed('SAFI', '🧹 Queue tms7at w music w9fat.'))
 
 def queue_embed(st: MusicState) -> discord.Embed:
@@ -858,12 +1069,12 @@ async def khrej(interaction: discord.Interaction):
     if not st: return
     st.queue.clear()
     st.loop = False
-    st.current = None
-    st.skip_requested = True
+    invalidate_playback(st)
+    await interaction.response.defer(thinking=True)
     if st.voice:
         await st.voice.disconnect(force=True)
         st.voice = None
-    await interaction.response.send_message(embed=embed('BSSLAMA', '👋 TOV4R khrej mn vocal.'))
+    await interaction.followup.send(embed=embed('BSSLAMA', '👋 TOV4R khrej mn vocal.'))
 
 @bot.tree.command(name='dj', description='💎 DJ Premium status, prix w accès')
 async def dj(interaction: discord.Interaction):
@@ -916,9 +1127,9 @@ async def djrevoke(interaction: discord.Interaction, membre: discord.Member):
 @app_commands.describe(ghnya='Smiya, lien ou playlist publique')
 async def djplay(interaction: discord.Interaction, ghnya: str):
     if not await require_dj(interaction): return
-    st = await ensure_voice(interaction)
+    st = await ensure_voice(interaction, ephemeral=True)
     if not st: return
-    await interaction.response.defer(thinking=True, ephemeral=True)
+    generation = st.generation
     if len(st.queue) >= MAX_QUEUE:
         await interaction.followup.send('Queue 3amra.', ephemeral=True)
         return
@@ -926,12 +1137,11 @@ async def djplay(interaction: discord.Interaction, ghnya: str):
         tracks = await find_tracks(ghnya, interaction.user.display_name, min(MAX_QUEUE - len(st.queue), MAX_PLAYLIST_IMPORT))
         if not tracks:
             raise ValueError('Playlist/source non disponible.')
+        tracks = enqueue_tracks(st, tracks, generation, priority=True)
     except Exception as exc:
-        log.warning('DJ play lookup failed: %s', exc)
-        await interaction.followup.send(f'❌ {str(exc)[:300]}', ephemeral=True)
+        log.warning('DJ play lookup failed: %s', type(exc).__name__)
+        await interaction.followup.send(f'❌ {public_error(exc)}', ephemeral=True)
         return
-    for track in reversed(tracks):
-        st.queue.appendleft(track)
     await interaction.followup.send(embed=embed('DJ PRIORITY', f'💎 **{len(tracks)} tracks** tzado louwlin!\n🎧 {tracks[0].title}'), ephemeral=True)
     if not st.current and not st.lock.locked():
         asyncio.create_task(advance(interaction.guild.id))
@@ -942,13 +1152,12 @@ async def djremove(interaction: discord.Interaction, numero: app_commands.Range[
     if not await require_dj(interaction): return
     st = await member_state(interaction)
     if not st: return
-    async with st.lock:
-        items = list(st.queue)
-        if numero > len(items):
-            await interaction.response.send_message('❌ Had numéro makaynch f queue.', ephemeral=True)
-            return
-        removed = items.pop(numero - 1)
-        st.queue = deque(items)
+    items = list(st.queue)
+    if numero > len(items):
+        await interaction.response.send_message('❌ Had numéro makaynch f queue.', ephemeral=True)
+        return
+    removed = items.pop(numero - 1)
+    st.queue = deque(items)
     await interaction.response.send_message(embed=embed('DJ REMOVE', f'🗑️ T7ydat **{removed.title}**.'), ephemeral=True)
 
 @bot.tree.command(name='djmove', description='💎 DJ: bddl tartib dyal queue')
@@ -957,14 +1166,13 @@ async def djmove(interaction: discord.Interaction, mn: app_commands.Range[int, 1
     if not await require_dj(interaction): return
     st = await member_state(interaction)
     if not st: return
-    async with st.lock:
-        items = list(st.queue)
-        if mn > len(items) or l > len(items):
-            await interaction.response.send_message('❌ Numéro kharej queue.', ephemeral=True)
-            return
-        track = items.pop(mn - 1)
-        items.insert(l - 1, track)
-        st.queue = deque(items)
+    items = list(st.queue)
+    if mn > len(items) or l > len(items):
+        await interaction.response.send_message('❌ Numéro kharej queue.', ephemeral=True)
+        return
+    track = items.pop(mn - 1)
+    items.insert(l - 1, track)
+    st.queue = deque(items)
     await interaction.response.send_message(embed=embed('DJ MOVE', f'🎛️ **{track.title}**: `{mn}` → `{l}`'), ephemeral=True)
 
 @bot.tree.command(name='djclear', description='💎 DJ: khwi queue bla ma tstop music')
@@ -972,9 +1180,8 @@ async def djclear(interaction: discord.Interaction):
     if not await require_dj(interaction): return
     st = await member_state(interaction)
     if not st: return
-    async with st.lock:
-        count = len(st.queue)
-        st.queue.clear()
+    count = len(st.queue)
+    st.queue.clear()
     await interaction.response.send_message(embed=embed('DJ CLEAR', f'🧹 Tmsa7o {count} ghnya mn queue.'), ephemeral=True)
 
 @bot.tree.command(name='status', description='🩺 Wach TOV4R connected w kaytsma3 f vocal?')
@@ -1025,10 +1232,9 @@ class PureTone(discord.AudioSource):
 
 
 async def prepare_audio_test(interaction: discord.Interaction):
-    st = await ensure_voice(interaction)
+    st = await ensure_voice(interaction, ephemeral=True)
     if not st:
         return None
-    await interaction.response.defer(thinking=True, ephemeral=True)
     vc = st.voice
     if not vc or not vc.is_connected():
         await interaction.followup.send('❌ Bot ma connectach l vocal.', ephemeral=True)
@@ -1036,11 +1242,12 @@ async def prepare_audio_test(interaction: discord.Interaction):
     # Cancel ongoing music before testing (otherwise testaudio only said "busy").
     st.loop = False
     st.queue.clear()
-    st.skip_requested = True
+    invalidate_playback(st)
     if vc.is_playing() or vc.is_paused():
         vc.stop()
         await asyncio.sleep(0.4)
     st.current = None
+    st.idle_task = asyncio.create_task(idle_disconnect(interaction.guild.id))
     return vc
 
 
@@ -1113,7 +1320,7 @@ async def testlink(interaction: discord.Interaction, lien: str):
                'Hadchi y3ni lmochkil f source/FFmpeg, machi f Discord Voice.')),
             ephemeral=True)
     except Exception as exc:
-        log.warning('Test link failed: %s: %s', type(exc).__name__, str(exc)[:350])
+        log.warning('Test link failed: %s: %s', type(exc).__name__, public_error(exc))
         await interaction.followup.send(embed=embed('TEST LINK • MA KHEDMATCH',
             f'❌ Had lien ma t7ellch: **{type(exc).__name__}**\n'
             'Jarrab lien YouTube/SoundCloud akhor, ou met a jour yt-dlp. '
@@ -1136,7 +1343,7 @@ async def spotifyinfo(interaction: discord.Interaction, lien: str):
             'Pour jouer: utilise un lien audio qui permet sa diffusion.'), ephemeral=True)
     except Exception as exc:
         log.warning('Spotify metadata failed: %s', type(exc).__name__)
-        await interaction.followup.send(embed=embed('SPOTIFY NON DISPONIBLE', str(exc)[:350]), ephemeral=True)
+        await interaction.followup.send(embed=embed('SPOTIFY NON DISPONIBLE', public_error(exc)), ephemeral=True)
 
 
 @bot.tree.command(name='tov4r', description='🎛️ Panel + ga3 commandes + DJ Premium')
