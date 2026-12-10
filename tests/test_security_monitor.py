@@ -25,3 +25,26 @@ class SecurityTest(unittest.TestCase):
         self.assertFalse(m.observe(1,'bot',101))
         self.assertTrue(m.observe(2,'bot',101))
         self.assertTrue(m.observe(1,'bot',161))
+
+    def test_actor_isolation_dedup_and_expiry(self):
+        m=SecurityMonitor()
+        for x in range(4):
+            self.assertFalse(m.observe_actor(1,10,'destructive',x,100+x))
+        self.assertFalse(m.observe_actor(1,10,'destructive',3,104))
+        self.assertFalse(m.observe_actor(1,11,'destructive',4,104))
+        self.assertFalse(m.observe_actor(2,10,'destructive',4,104))
+        self.assertTrue(m.observe_actor(1,10,'destructive',4,104))
+        self.assertFalse(m.backup_allowed(1,105))
+        self.assertTrue(m.backup_allowed(2,105))
+        self.assertFalse(m.observe_actor(1,10,'destructive',5,105))
+        m.prune(300)
+        self.assertFalse(m.actor_events)
+        self.assertTrue(m.backup_allowed(1,300))
+
+    def test_bot_raid_pauses_verification(self):
+        m=SecurityMonitor()
+        for x in range(3): self.assertFalse(m.observe(1,'bot_burst',100+x))
+        self.assertTrue(m.observe(1,'bot_burst',103))
+        self.assertTrue(m.paused(1,104))
+        self.assertFalse(m.paused(2,104))
+        self.assertFalse(m.paused(1,224))

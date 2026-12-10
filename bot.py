@@ -22,7 +22,7 @@ from focus_setup import focus_server, restore_server, restore_active_template
 from setup_service import provision_server, provision_modules, reserved_staff_role
 from level_rewards import TIERS, reward_role, tracked_reward, grant_rewards
 from cosmetics import CATALOG, STARTER_CREDITS
-from community_tools import eligible, save_backup, read_backup, restore_settings
+from community_tools import eligible, save_backup, read_backup, restore_settings, automatic_backup_due
 from localization import tr
 from unified_setup import provision_all
 from automod import AutoMod, AutoModCommands, RETENTION
@@ -93,6 +93,7 @@ class Community(commands.Bot):
         self.voice_previous=set()
         self.voice_sample_at=None
         self.security=SecurityMonitor()
+        self.last_security_backup_check=float('-inf')
         self.automod=AutoMod(self)
     async def setup_hook(self):
         expected=os.getenv('DISCORD_APPLICATION_ID','').strip()
@@ -173,20 +174,73 @@ class Community(commands.Bot):
             try: await channel.send(embed=embed('🛡 TOV4R Security • '+kind,detail))
             except discord.HTTPException: log.warning('Security alert delivery failed guild=%s',guild.id)
 
+    async def contain_security_actor(self,guild,actor_id):
+        """Only remove assignable privileged roles from a verified audit actor."""
+        if actor_id in (guild.owner_id,self.user.id): return 'Protected account; no action.'
+        try: member=await guild.fetch_member(actor_id)
+        except discord.HTTPException: return 'Could not verify the current member; no action.'
+        cfg=self.store.config(guild.id)
+        if not cfg['security_enabled'] or not cfg['anti_nuke_enforce'] or member.id==guild.owner_id:
+            return 'Automatic containment disabled or protected account.'
+        me=guild.me
+        if not me or not me.guild_permissions.manage_roles or member.top_role>=me.top_role:
+            return 'Containment unavailable: missing permissions or role hierarchy.'
+        privileged=('administrator','manage_guild','manage_channels','manage_roles',
+                    'manage_webhooks','ban_members','kick_members')
+        roles=[r for r in member.roles if any(getattr(r.permissions,p,False) for p in privileged)]
+        removed=0
+        skipped=0
+        for role in roles:
+            if role.is_default() or role.managed or role>=me.top_role:
+                skipped+=1
+                continue
+            current=self.store.config(guild.id)
+            if member.id==guild.owner_id or not current['security_enabled'] or not current['anti_nuke_enforce']:
+                break
+            try:
+                await member.remove_roles(role,reason='TOV4R Anti-Nuke: verified repeated destructive audit actions',atomic=True)
+                removed+=1
+            except discord.HTTPException:
+                skipped+=1
+        return f'Privileged roles removed: {removed}; unavailable: {skipped}. Review remaining permissions manually. No automatic ban.'
+
     async def on_audit_log_entry_create(self,entry):
         guild=entry.guild
-        if not self.store.config(guild.id)['security_enabled']: return
-        if entry.user_id==self.user.id: return
-        if entry.action in (discord.AuditLogAction.channel_delete,discord.AuditLogAction.role_delete,discord.AuditLogAction.ban,discord.AuditLogAction.kick):
-            if self.security.observe(guild.id,'destructive'):
-                await self.security_alert(guild,'Destructive activity','Unusual burst of channel/role deletions or moderation actions. Review Discord audit log. No automatic punishment.')
+        cfg=self.store.config(guild.id)
+        actor=entry.user_id
+        if not cfg['security_enabled'] or not actor or actor in (self.user.id,guild.owner_id): return
+        # Ignore delayed/replayed audit entries rather than sanctioning stale actions.
+        age=(discord.utils.utcnow()-entry.created_at).total_seconds()
+        if not -5<=age<=60: return
+        action=entry.action.name
+        categories={
+            'channel_delete':'destructive','role_delete':'destructive','webhook_delete':'destructive',
+            'ban':'moderation','kick':'moderation',
+            'channel_create':'creation','role_create':'creation','webhook_create':'creation',
+            'role_update':'permissions','member_role_update':'permissions',
+            'overwrite_create':'permissions','overwrite_update':'permissions','overwrite_delete':'permissions',
+            'guild_update':'permissions','bot_add':'bot_add',
+        }
+        kind=categories.get(action)
+        if kind is None: return
+        if kind=='destructive' and self.security.observe(guild.id,'destructive'):
+            await self.security_alert(guild,'Destructive activity','Unusual burst of destructive actions. Review the Discord audit log.')
+        if not self.security.observe_actor(guild.id,actor,kind,entry.id): return
+        outcome='Alert only; review the Discord audit log.'
+        if kind in ('destructive','moderation') and cfg['anti_nuke_enforce']:
+            async with self.locks[('anti-nuke',guild.id,actor)]:
+                outcome=await self.contain_security_actor(guild,actor)
+        await self.security_alert(guild,'Anti-Nuke '+kind,f'Audit actor ID: {actor}. Action: {action}. {outcome}')
 
     async def on_member_join(self,member):
         cfg=self.store.config(member.guild.id)
         if cfg['security_enabled']:
             if member.bot:
+                burst=self.security.observe(member.guild.id,'bot_burst')
                 if self.security.observe(member.guild.id,'bot'):
                     await self.security_alert(member.guild,'Bot joined','A bot joined the server. Verify that it was authorized.')
+                if burst:
+                    await self.security_alert(member.guild,'Bot raid','Unusual bot joins detected. Verification and automatic roles temporarily paused.')
             elif self.security.observe(member.guild.id,'join'):
                 await self.security_alert(member.guild,'Join burst','Unusual member joins detected. Automatic roles temporarily paused; check new members manually.')
         role=member.guild.get_role(cfg['autorole'])
@@ -531,6 +585,18 @@ class Community(commands.Bot):
             except discord.HTTPException: log.warning('Giveaway delivery deferred %s',r['message'])
         now=time.monotonic()
         self.security.prune(now)
+        if now-self.last_security_backup_check>=600:
+            self.last_security_backup_check=now
+            from server_manager import snapshot
+            for guild in self.guilds:
+                if guild.unavailable or not self.store.config(guild.id)['security_enabled']: continue
+                if not self.security.backup_allowed(guild.id,now): continue
+                try:
+                    if automatic_backup_due(self.store,guild.id):
+                        save_backup(self.store,guild.id,snapshot(guild),kind='automatic')
+                except Exception:
+                    log.exception('Automatic security backup failed guild=%s',guild.id)
+                await asyncio.sleep(0)
         self.automod.prune(now)
         self.store.run('DELETE FROM automod_incidents WHERE at<=?',(time.time()-RETENTION,))
         for key in list(self.spam):
@@ -903,12 +969,21 @@ class Features(commands.Cog):
     @app_commands.guild_only()
     @app_commands.command(description='Show security configuration and recent alerts privately')
     @app_commands.checks.has_permissions(manage_guild=True)
-    async def security_status(self,i:discord.Interaction):
+    async def security_status(self,i:discord.Interaction,anti_nuke:bool|None=None):
+        if not server_owner(i.guild,i.user): raise ValueError('Server owner only.')
         cfg=self.bot.store.config(i.guild_id)
+        if anti_nuke is not None:
+            if anti_nuke and (not cfg['security_enabled'] or not i.guild.me or not i.guild.me.guild_permissions.manage_roles or not i.guild.me.guild_permissions.view_audit_log):
+                raise ValueError('Enable Security in /setup and grant View Audit Log and Manage Roles first.')
+            self.bot.security.clear(i.guild_id)
+            cfg=self.bot.store.update(i.guild_id,{'anti_nuke_enforce':anti_nuke})
         channel=i.guild.get_channel(cfg['security_channel'])
         usable=isinstance(channel,discord.TextChannel) and not public_access(self.bot,i.guild,channel)
         e=embed('🛡 TOV4R • Security Center')
         e.add_field(name='Monitoring',value='Enabled' if cfg['security_enabled'] else 'Disabled')
+        e.add_field(name='Anti-Nuke',value=('Automatic role containment' if cfg['anti_nuke_enforce'] else 'Alert only') if cfg['security_enabled'] else 'Disabled')
+        e.add_field(name='Anti-Raid',value='Enabled' if cfg['security_enabled'] else 'Disabled')
+        e.add_field(name='Automatic backups',value='Daily • 5 retained' if cfg['security_enabled'] else 'Disabled')
         e.add_field(name='Audit log access',value='Available' if i.guild.me.guild_permissions.view_audit_log else 'Missing View Audit Log')
         e.add_field(name='Alerts',value=channel.mention if usable else 'Private status only')
         e.add_field(name='Auto-role pause',value='Active' if cfg['security_enabled'] and self.bot.security.paused(i.guild_id) else 'Inactive')
@@ -1124,11 +1199,11 @@ class Features(commands.Cog):
 
     @app_commands.guild_only()
     @app_commands.command(description='Owner: save and download a private server structure and bot settings backup')
-    async def backup(self,i:discord.Interaction):
+    async def backup(self,i:discord.Interaction,backup_id:app_commands.Range[int,1,2147483647]|None=None):
         if i.user.id!=i.guild.owner_id: raise ValueError('Server owner only.')
         await i.response.defer(ephemeral=True)
         from server_manager import snapshot
-        bid=save_backup(self.bot.store,i.guild_id,snapshot(i.guild))
+        bid=backup_id if backup_id is not None else save_backup(self.bot.store,i.guild_id,snapshot(i.guild))
         payload=json.dumps(read_backup(self.bot.store,i.guild_id,bid),ensure_ascii=False,indent=2).encode()
         await i.followup.send(f'Backup #{bid}. Includes roles, channels, permissions and selected bot settings. No messages. Keep private.',file=discord.File(io.BytesIO(payload),filename=f'tov4r-backup-{bid}.json'),ephemeral=True)
 
@@ -1136,8 +1211,8 @@ class Features(commands.Cog):
     @app_commands.command(description='Owner: list saved server backup IDs')
     async def backup_list(self,i:discord.Interaction):
         if i.user.id!=i.guild.owner_id: raise ValueError('Server owner only.')
-        rows=self.bot.store.all('SELECT id,created FROM community_backups WHERE guild=? ORDER BY id DESC LIMIT 5',(i.guild_id,))
-        await reply(i,'\n'.join(f"#{r['id']} • <t:{int(r['created'])}:F>" for r in rows) or 'No backups. Use /backup.')
+        rows=self.bot.store.all('SELECT id,created,kind FROM community_backups WHERE guild=? ORDER BY id DESC LIMIT 10',(i.guild_id,))
+        await reply(i,'\n'.join(f"#{r['id']} • {r['kind']} • <t:{int(r['created'])}:F>" for r in rows) or 'No backups. Use /backup.')
 
     @app_commands.guild_only()
     @app_commands.command(description='Owner: preview or restore bot settings only from a server backup')

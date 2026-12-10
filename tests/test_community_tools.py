@@ -24,3 +24,13 @@ class CommunityToolsTest(unittest.TestCase):
         self.assertFalse(eligible(self.s,member,{'role_id':6,'min_level':0}))
         member.bot=True
         self.assertFalse(eligible(self.s,member,{'role_id':0,'min_level':0}))
+
+    def test_auto_backups_keep_manual_backups(self):
+        from community_tools import automatic_backup_due
+        self.assertTrue(automatic_backup_due(self.s,1))
+        manual=save_backup(self.s,1,{'roles':[]})
+        for _ in range(6): save_backup(self.s,1,{},kind='automatic')
+        self.assertFalse(automatic_backup_due(self.s,1))
+        self.assertTrue(automatic_backup_due(self.s,2))
+        self.assertEqual(len(self.s.all("SELECT id FROM community_backups WHERE guild=1 AND kind='automatic'")),5)
+        self.assertEqual(read_backup(self.s,1,manual)['structure'],{'roles':[]})
