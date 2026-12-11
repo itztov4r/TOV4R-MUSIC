@@ -1,5 +1,6 @@
 """Bounded guild-scoped moderation; opt-in three-strike bans, no stored message content."""
 import re
+import os
 import time
 import logging
 from collections import defaultdict,deque
@@ -64,13 +65,91 @@ def warning_text(lang,server,reason,iid,count,ban_mode,action):
         return f"TOV4R • {server} — Warning {count}/3" + (" (3 warnings f 24h = ban)" if ban_mode else "") + f"\nSabab: {reason}. Case #{iid}. {action}. Hder m3a staff ila kan ghalat."
     return f"TOV4R • {server} — Warning {count}/3" + (" (third incident in 24h = ban)" if ban_mode else "") + f"\nReason: {reason}. Case #{iid}. {action}. Contact staff if this was a mistake."
 
+class RaidWatch:
+    """Track only distinct arrivals in the detected wave and their own new messages."""
+    def __init__(self):
+        self.joins = {}
+        self.watch = {}
+        self.messages = {}
+        self.wave_until = 0
+
+    def prune(self, now):
+        self.joins = {k:v for k,v in self.joins.items() if now-v <= 30}
+        for user, (_, until) in list(self.watch.items()):
+            if now > until:
+                self.watch.pop(user)
+                self.messages.pop(user, None)
+
+    def join(self, user, joined, now):
+        self.prune(now)
+        self.joins[(user, joined)] = now
+        if len({uid for uid, _ in self.joins}) >= 8:
+            self.wave_until = now + 120
+            for uid, arrival in self.joins:
+                self.watch[uid] = (arrival, now + 120)
+        elif now < self.wave_until:
+            self.watch[user] = (joined, now + 120)
+
+    def spam(self, user, joined, mid, content, now):
+        current = self.watch.get(user)
+        if not current or current[0] != joined or now > current[1]:
+            return False
+        q = self.messages.setdefault(user, deque(maxlen=FLOOD_LIMIT))
+        while q and now-q[0][0] > SPAM_WINDOW:
+            q.popleft()
+        if any(m == mid for _, m, _ in q):
+            return False
+        normalized = " ".join(content.casefold().split())
+        fp = hash(normalized) if len(normalized) >= 12 else None
+        q.append((now, mid, fp))
+        return len(q) >= FLOOD_LIMIT or (fp is not None and sum(x == fp for _, _, x in q) >= REPEAT_LIMIT)
+
+
 class AutoMod:
     def __init__(self,bot):
         self.bot=bot
         self.samples=defaultdict(deque)
         self.pings=defaultdict(deque)
+        self.raid_guild = int(os.getenv("GUARD_GUILD") or 0)
+        self.raid = RaidWatch()
+        bot.add_listener(self.raid_join, "on_member_join")
+        bot.add_listener(self.raid_ready, "on_ready")
+
+    async def raid_ready(self):
+        guild = self.bot.get_guild(self.raid_guild)
+        if guild and guild.me:
+            log.info("Raid-wave policy monitoring=%s ban_members=%s", bool(self.bot.store.config(guild.id)["security_enabled"]), guild.me.guild_permissions.ban_members)
+
+    async def raid_join(self, member):
+        if member.guild.id == self.raid_guild and member.joined_at and not protected(member) and self.bot.store.config(member.guild.id)["security_enabled"]:
+            self.raid.join(member.id, member.joined_at, time.monotonic())
+
+    async def ban_raid_spammer(self, member):
+        guild = member.guild
+        async with self.bot.locks[("automod", guild.id, member.id)]:
+            if member.id not in self.raid.watch:
+                return True
+            try:
+                live = await guild.fetch_member(member.id)
+                if (live.joined_at != member.joined_at or protected(live) or
+                    not self.bot.store.config(guild.id)["security_enabled"]):
+                    return False
+                if not guild.me.guild_permissions.ban_members or live.top_role >= guild.me.top_role:
+                    outcome = "البان تعذر بسبب الصلاحيات أو ترتيب الرولات"
+                else:
+                    await live.ban(reason="TOV4R: verified message spam by a raid-wave arrival", delete_message_seconds=0)
+                    outcome = "تبان بسبب السبام فموجة الدخول"
+            except discord.NotFound:
+                return True
+            except discord.HTTPException:
+                outcome = "تعذر تنفيذ البان، راجع العضو"
+            self.raid.watch.pop(member.id, None)
+            self.raid.messages.pop(member.id, None)
+            await self.bot.security_alert(guild, "Raid spam", f"@{member.name} · {outcome}")
+            return outcome.startswith("تبان")
     def prune(self,now=None):
         now=time.monotonic() if now is None else now
+        self.raid.prune(now)
         for k,q in list(self.samples.items()):
             if not q or now-q[-1][0]>30: self.samples.pop(k,None)
         for k,q in list(self.pings.items()):
@@ -101,6 +180,10 @@ class AutoMod:
         member=message.author; guild=message.guild
         if protected(member): return False
         cfg=self.bot.store.config(guild.id)
+        if (not edited and guild.id == self.raid_guild and cfg["security_enabled"]
+                and self.raid.spam(member.id, member.joined_at, message.id, message.content, time.monotonic())):
+            if await self.ban_raid_spammer(member):
+                return True
         reason=self.reason(message,cfg,edited)
         if not reason: return False
         async with self.bot.locks[("automod",guild.id,member.id)]:
@@ -187,3 +270,4 @@ class AutoModCommands(commands.Cog):
         await reply(i,"Case dismissed. Existing sanctions are not reversed; use /untimeout or /unban if appropriate.")
     async def cog_app_command_error(self,i,error):
         await reply(i,"Moderation permission required or action unavailable.")
+
