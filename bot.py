@@ -1,5 +1,7 @@
 import os
 import time
+import hmac
+from aiohttp import web
 import logging
 import discord
 from discord import app_commands
@@ -27,6 +29,26 @@ class Monitor(discord.Client):
             for cmd in commands:
                 tree.add_command(cmd, guild=scope)
         await tree.sync()  # Remove legacy global music commands for this application.
+        secret = os.getenv("GUARD_SECRET")
+        if secret:
+            app = web.Application(client_max_size=4096)
+            async def receive(request):
+                if not hmac.compare_digest(request.headers.get("Authorization", "").encode(), ("Bearer " + secret).encode()):
+                    raise web.HTTPForbidden()
+                packet = await request.json()
+                if not isinstance(packet, dict) or packet.get("guild") != scope.id:
+                    raise web.HTTPBadRequest()
+                if packet.get("kind") == "heartbeat":
+                    self.guard_peer = time.monotonic()
+                elif isinstance(packet.get("alert"), str) and packet["alert"]:
+                    state.log("guard", "🚨 Tov4r Bot · " + packet["alert"][:190])
+                else:
+                    raise web.HTTPBadRequest()
+                return web.Response(text="ack")
+            app.router.add_post("/guard", receive)
+            self.guard_runner = web.AppRunner(app, access_log=None)
+            await self.guard_runner.setup()
+            await web.TCPSite(self.guard_runner, "::", int(os.getenv("GUARD_PORT", "8571"))).start()
         worker.start()
 
 client = Monitor(intents=intents, allowed_mentions=discord.AllowedMentions.none())
@@ -103,6 +125,8 @@ async def on_audit_log_entry_create(entry):
     if entry.guild.id != scope.id:
         return
     actor = await audit_username(entry.guild, entry.user, entry.user_id)
+    if entry.action.name in ("channel_delete", "role_delete", "bot_add", "webhook_create"):
+        state.log("guard", f"⚠️ {entry.action.name} · المنفذ {actor} · راجع Audit Log.")
     target = entry.target
     kind = entry.action.target_type
     target_id = getattr(target, "id", None)
@@ -155,6 +179,9 @@ async def worker():
     guild = client.get_guild(scope.id)
     if not guild or guild.unavailable:
         return
+    if getattr(client, "guard_peer", 0) and time.monotonic() - client.guard_peer > 240:
+        state.log("guard", "⚠️ دازو 4 دقايق بلا إشارة من بوت الحماية. شوف واش باقي خدام.")
+        client.guard_peer = 0
     db = state.db
     job = db.execute("SELECT id,room FROM plans WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
     if job:
@@ -175,7 +202,7 @@ async def worker():
         proposal = state.propose()
         if proposal.startswith("#"):
             state.log("suggestion", proposal + " · /gadha")
-    rows = db.execute("SELECT id,ts,detail FROM events WHERE sent=0 ORDER BY id LIMIT 8").fetchall()
+    rows = db.execute("SELECT id,ts,detail FROM events WHERE sent=0 ORDER BY (kind='guard') DESC, id LIMIT 8").fetchall()
     if rows:
         try:
             recipient = client.get_user(guild.owner_id) or await client.fetch_user(guild.owner_id)
@@ -191,3 +218,4 @@ async def ready():
     await client.wait_until_ready()
 
 client.run(os.environ["DISCORD_TOKEN"])
+
