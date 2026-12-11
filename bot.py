@@ -1,5 +1,6 @@
 from __future__ import annotations
 import asyncio
+import aiohttp
 import collections
 import io
 import json
@@ -160,6 +161,34 @@ class Community(commands.Bot):
     async def on_ready(self):
         log.info('Connected as %s, %s servers',self.user,len(self.guilds))
         await self.change_presence(activity=discord.Game('/help • Tov4r Bot'))
+        if os.getenv('GUARD_HOST') and not self.guard_heartbeat.is_running():
+            self.guard_heartbeat.start()
+
+    async def guard_send(self, guild_id, packet):
+        host = os.getenv('GUARD_HOST', '')
+        key = os.getenv('GUARD_SECRET', '')
+        if not host.endswith('.railway.internal') or not key or str(guild_id) != os.getenv('GUARD_GUILD'):
+            return False
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as session:
+                async with session.post(f'http://{host}:8571/guard', json={'guild': guild_id, **packet},
+                                        headers={'Authorization': 'Bearer ' + key}, allow_redirects=False) as response:
+                    return response.status == 200 and await response.text() == 'ack'
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return False
+
+    @tasks.loop(seconds=60)
+    async def guard_heartbeat(self):
+        guild_id = int(os.environ['GUARD_GUILD'])
+        guild = self.get_guild(guild_id)
+        linked = await self.guard_send(guild_id, {'kind': 'heartbeat'})
+        p = guild.me.guild_permissions if guild and guild.me else None
+        cfg = self.store.config(guild_id) if guild else {}
+        status = (linked, bool(guild), bool(p and p.view_audit_log), bool(p and p.manage_roles),
+                  bool(cfg and cfg['security_enabled']), bool(cfg and cfg['anti_nuke_enforce']))
+        if getattr(self, '_guard_status', None) != status:
+            log.info('Guard link=%s guild=%s audit=%s roles=%s monitoring=%s containment=%s', *status)
+            self._guard_status = status
     async def audit(self,guild,kind,detail):
         self.store.event(guild.id,kind,detail)
         c=guild.get_channel(self.store.config(guild.id)['logs_channel'])
@@ -168,6 +197,9 @@ class Community(commands.Bot):
             except discord.HTTPException: log.warning('Cannot send log to guild %s',guild.id)
     async def security_alert(self,guild,kind,detail):
         self.store.event(guild.id,'Security '+kind,detail)
+        if str(guild.id) == os.getenv('GUARD_GUILD'):
+            if not await self.guard_send(guild.id, {'alert': kind + ' · ' + detail}):
+                log.warning('Guard relay unavailable; continuing local alert')
         channel=guild.get_channel(self.store.config(guild.id)['security_channel'])
         # Never post security alerts in a public channel.
         if isinstance(channel,discord.TextChannel) and not public_access(self,guild,channel):
@@ -1287,3 +1319,4 @@ if __name__=='__main__':
             if file.is_file() and not file.is_symlink(): os.chown(file,account.pw_uid,account.pw_gid)
         os.setgroups([]); os.setgid(account.pw_gid); os.setuid(account.pw_uid)
     Community().run(token,log_handler=None)
+
