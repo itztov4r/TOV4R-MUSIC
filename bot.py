@@ -16,6 +16,16 @@ intents.voice_states = intents.moderation = True
 
 class Monitor(discord.Client):
     async def setup_hook(self):
+        global scope
+        if not state.guild_id:
+            servers = [g async for g in self.fetch_guilds(limit=2)]
+            if len(servers) != 1:
+                raise RuntimeError("Set GUILD_ID: bot belongs to zero or multiple servers")
+            commands = tree.get_commands(guild=scope)
+            scope = discord.Object(id=servers[0].id)
+            state.open_store(scope.id)
+            for cmd in commands:
+                tree.add_command(cmd, guild=scope)
         await tree.sync(guild=scope)
         await tree.sync()  # Remove legacy global music commands for this application.
         worker.start()

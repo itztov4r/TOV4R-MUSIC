@@ -3,15 +3,22 @@ import sqlite3
 import time
 from pathlib import Path
 
-guild_id = int(os.environ["GUILD_ID"])
-path = Path(os.getenv("DATA_DIR", "data")) / f"{guild_id}.sqlite3"
-path.parent.mkdir(parents=True, exist_ok=True)
-db = sqlite3.connect(path, timeout=10)
-db.execute("PRAGMA journal_mode=WAL")
-db.executescript("""
-CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, ts INTEGER, kind TEXT, detail TEXT, sent INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY, ts INTEGER, room TEXT, reason TEXT, status TEXT, result TEXT DEFAULT '');
-""")
+guild_id = int(os.getenv("GUILD_ID") or 0)
+
+def open_store(server_id):
+    global db, guild_id
+    guild_id = server_id
+    path = Path(os.getenv("DATA_DIR", "data")) / f"{server_id}.sqlite3"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path, timeout=10)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, ts INTEGER, kind TEXT, detail TEXT, sent INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS plans(id INTEGER PRIMARY KEY, ts INTEGER, room TEXT, reason TEXT, status TEXT, result TEXT DEFAULT '');
+    """)
+
+if guild_id:
+    open_store(guild_id)
 
 def log(kind, detail):
     with db:
