@@ -56,7 +56,7 @@ tree = app_commands.CommandTree(client)
 
 def record(guild, kind, detail):
     if guild and guild.id == scope.id:
-        state.log(kind, detail[:170])
+        state.log(kind, detail[:850])
 
 @client.event
 async def on_ready():
@@ -89,7 +89,7 @@ async def configure_guild(guild):
 @client.event
 async def on_message(message):
     if not message.author.bot:
-        record(message.guild, "message", f"💬 ميساج جديد فـ <#{message.channel.id}>")
+        record(message.guild, "message", f"💬 @{clean(message.author.name)} كتب ميساج فـ <#{message.channel.id}>")
 
 @client.event
 async def on_member_join(member):
@@ -120,13 +120,61 @@ async def audit_username(guild, user, user_id):
     return "@" + discord.utils.escape_markdown(user.name)
 
 
+def clean(value):
+    return discord.utils.escape_markdown(" ".join(str(value).split())[:100])
+
+def shown(value):
+    if value is None:
+        return "بلا قيمة"
+    if isinstance(value, bool):
+        return "مفعّل" if value else "مطفي"
+    return clean(getattr(value, "name", value))
+
+def audit_detail(entry, actor, label, subject):
+    action = entry.action.name
+    before, after = entry.before, entry.after
+    if action in ("member_move", "member_disconnect"):
+        count = getattr(entry.extra, "count", None)
+        who = f"{count} عضو" if count else "أعضاء"
+        if action == "member_disconnect":
+            return f"{actor} خرّج {who} من الفوكال"
+        channel = getattr(entry.extra, "channel", None)
+        dest = getattr(channel, "name", None)
+        return f"{actor} نقل {who}" + (f" لفوكال {clean(dest)}" if dest else " لفوكال آخر")
+    parts = []
+    if action == "member_role_update":
+        for side, verb in ((after, "زاد"), (before, "حيّد")):
+            roles = getattr(side, "roles", [])
+            if roles:
+                parts.append(verb + " رول " + "، ".join(clean(getattr(r, "name", None) or "باسم غير متاح") for r in roles))
+        return f"{actor} · {label} · " + ("، ".join(parts) or "بدّل الرولات، تفاصيل التغيير ما وصلاتش")
+    if action.startswith("overwrite_"):
+        title = {"overwrite_create":"زاد استثناء ديال الصلاحيات", "overwrite_update":"بدّل استثناء ديال الصلاحيات", "overwrite_delete":"حيّد استثناء ديال الصلاحيات"}[action]
+        def flags(side, name):
+            return {k for k, enabled in (getattr(side, name, None) or []) if enabled}
+        old_allow, old_deny = flags(before, "allow"), flags(before, "deny")
+        new_allow, new_deny = flags(after, "allow"), flags(after, "deny")
+        for perm in sorted(old_allow | old_deny | new_allow | new_deny):
+            old = "سماح" if perm in old_allow else "منع" if perm in old_deny else "موروث"
+            new = "سماح" if perm in new_allow else "منع" if perm in new_deny else "موروث"
+            if old != new:
+                parts.append(f"{perm} ({old} → {new})")
+        return f"{actor} {title} فـ {label} لـ {subject}" + (" · " + "، ".join(parts) if parts else "")
+    fields = {"name":"الاسم", "nick":"اللقب", "mute":"كتم الميكرو", "deaf":"كتم السمع", "timed_out_until":"نهاية الـtimeout", "topic":"وصف القناة", "slowmode_delay":"الـslowmode بالثواني", "user_limit":"عدد البلايص", "bitrate":"جودة الصوت", "nsfw":"تقييد السن", "position":"الترتيب", "hoist":"عرض الرول بوحدو", "mentionable":"منشن الرول", "colour":"اللون"}
+    for key, name in fields.items():
+        if hasattr(before, key) or hasattr(after, key):
+            old, new = getattr(before,key,None), getattr(after,key,None)
+            if old != new:
+                parts.append(f"{name} ({shown(old)} → {shown(new)})")
+    titles = {"member_update":"بدّل إعدادات العضو", "channel_update":"بدّل إعدادات القناة", "channel_delete":"مسح القناة", "channel_create":"خلق قناة", "role_create":"خلق رول", "role_update":"بدّل الرول", "role_delete":"مسح الرول", "bot_add":"زاد البوت", "ban":"عطى بان لـ", "kick":"طرد", "unban":"حيّد البان على", "webhook_create":"خلق webhook"}
+    return f"{actor} {titles.get(action, action)} {label}" + (" · " + "، ".join(parts) if parts else "")
+
+
 @client.event
 async def on_audit_log_entry_create(entry):
     if entry.guild.id != scope.id:
         return
     actor = await audit_username(entry.guild, entry.user, entry.user_id)
-    if entry.action.name in ("channel_delete", "role_delete", "bot_add", "webhook_create"):
-        state.log("guard", f"⚠️ {entry.action.name} · المنفذ {actor} · راجع Audit Log.")
     target = entry.target
     kind = entry.action.target_type
     target_id = getattr(target, "id", None)
@@ -140,7 +188,16 @@ async def on_audit_log_entry_create(entry):
                 target = entry.guild.get_channel_or_thread(target_id)
         name = getattr(target, "name", None) or getattr(entry.before, "name", None) or getattr(entry.after, "name", None)
         label = discord.utils.escape_markdown(name) if isinstance(name, str) else "الاسم غير متاح"
-    record(entry.guild, "audit", f"⚙️ {entry.action.name} · المنفذ {actor} · الهدف {label}")
+    subject = ""
+    if entry.action.name.startswith("overwrite_"):
+        extra = entry.extra
+        if isinstance(extra, discord.Role) or getattr(extra, "type", None) is discord.Role:
+            role = entry.guild.get_role(extra.id)
+            subject = clean(getattr(extra, "name", None) or getattr(role, "name", None) or "رول محذوف")
+        else:
+            subject = await audit_username(entry.guild, extra, getattr(extra, "id", None))
+    urgent = entry.action.name in ("channel_delete", "role_delete", "bot_add", "webhook_create")
+    record(entry.guild, "guard" if urgent else "audit", ("⚠️ " if urgent else "⚙️ ") + audit_detail(entry, actor, label, subject))
 
 async def owner(i):
     if i.guild and i.guild.id == scope.id and i.user.id == i.guild.owner_id:
@@ -204,6 +261,15 @@ async def worker():
             state.log("suggestion", proposal + " · /gadha")
     rows = db.execute("SELECT id,ts,detail FROM events WHERE sent=0 ORDER BY (kind='guard') DESC, id LIMIT 8").fetchall()
     if rows:
+        batch = []
+        size = 0
+        for row in rows:
+            length = len(f"<t:{row[1]}:t> {row[2]}".encode("utf-16-le")) // 2 + 1
+            if batch and size + length > 1950:
+                break
+            batch.append(row)
+            size += length
+        rows = batch
         try:
             recipient = client.get_user(guild.owner_id) or await client.fetch_user(guild.owner_id)
             await recipient.send("\n".join(f"<t:{ts}:t> {d}" for _, ts, d in rows))
@@ -218,4 +284,5 @@ async def ready():
     await client.wait_until_ready()
 
 client.run(os.environ["DISCORD_TOKEN"])
+
 
