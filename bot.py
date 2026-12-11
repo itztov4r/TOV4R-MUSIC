@@ -26,7 +26,6 @@ class Monitor(discord.Client):
             state.open_store(scope.id)
             for cmd in commands:
                 tree.add_command(cmd, guild=scope)
-        await tree.sync(guild=scope)
         await tree.sync()  # Remove legacy global music commands for this application.
         worker.start()
 
@@ -39,9 +38,24 @@ def record(guild, kind, detail):
 
 @client.event
 async def on_ready():
+    print(f"Discord connected. Application ID {client.application_id}", flush=True)
     guild = client.get_guild(scope.id)
     if guild is None:
-        logging.warning("Configured guild unavailable")
+        logging.warning("Waiting for installation in configured guild")
+    else:
+        await configure_guild(guild)
+
+@client.event
+async def on_guild_join(guild):
+    await configure_guild(guild)
+
+async def configure_guild(guild):
+    if guild.id != scope.id:
+        return
+    try:
+        await tree.sync(guild=scope)
+    except discord.Forbidden:
+        logging.warning("Command registration denied for configured guild")
         return
     print("Monitor online in configured guild", flush=True)
     if guild.me.nick != "tov4r":
