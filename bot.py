@@ -85,9 +85,38 @@ async def on_voice_state_update(member, before, after):
     new = after.channel.name if after.channel else "—"
     record(member.guild, "voice_join" if after.channel else "voice_leave", f"🎧 {member} · {old} → {new}")
 
+async def audit_username(guild, user, user_id):
+    if user_id is None:
+        return "مستخدم غير معروف"
+    if not getattr(user, "name", None):
+        user = guild.get_member(user_id) or client.get_user(user_id)
+    if user is None:
+        try:
+            user = await client.fetch_user(user_id)
+        except discord.HTTPException:
+            return "مستخدم غير معروف"
+    return "@" + discord.utils.escape_markdown(user.name)
+
+
 @client.event
 async def on_audit_log_entry_create(entry):
-    record(entry.guild, "audit", f"⚙️ {entry.action.name} · المنفذ {entry.user_id} · الهدف {getattr(entry.target, 'id', '—')}")
+    if entry.guild.id != scope.id:
+        return
+    actor = await audit_username(entry.guild, entry.user, entry.user_id)
+    target = entry.target
+    kind = entry.action.target_type
+    target_id = getattr(target, "id", None)
+    if kind == "user" or isinstance(target, (discord.Member, discord.User)):
+        label = await audit_username(entry.guild, target, target_id)
+    else:
+        if target_id and not getattr(target, "name", None):
+            if kind == "role":
+                target = entry.guild.get_role(target_id)
+            elif kind in ("channel", "thread"):
+                target = entry.guild.get_channel_or_thread(target_id)
+        name = getattr(target, "name", None) or getattr(entry.before, "name", None) or getattr(entry.after, "name", None)
+        label = discord.utils.escape_markdown(name) if isinstance(name, str) else "الاسم غير متاح"
+    record(entry.guild, "audit", f"⚙️ {entry.action.name} · المنفذ {actor} · الهدف {label}")
 
 async def owner(i):
     if i.guild and i.guild.id == scope.id and i.user.id == i.guild.owner_id:
