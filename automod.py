@@ -57,6 +57,12 @@ def policy_count(store,guild,user,cfg,now):
     row=store.one("SELECT COUNT(*) AS n FROM automod_incidents WHERE guild=? AND user=? AND at>? AND dismissed=0",(guild,user,start))
     return row["n"]
 
+def second_warning_pending(store,guild,user,event_at,now):
+    """Do not count queued pre-timeout messages as a new post-timeout offense."""
+    row=store.one("SELECT MAX(timeout_until) AS until FROM automod_incidents WHERE guild=? AND user=? AND dismissed=0 AND at>?",(guild,user,now-WINDOW))
+    until=row["until"] or 0
+    return until>0 and (now<until or event_at<until)
+
 def protected(member):
     # All human members, including administrators and moderators, follow the
     # configured filters. Only the current guild owner is exempt.
@@ -64,10 +70,10 @@ def protected(member):
 
 def warning_text(lang,server,reason,iid,count,ban_mode,action):
     if lang=="fr":
-        return f"TOV4R • {server} — Avertissement {count}/3" + (f" (bannissement au 3e incident en 24 h)" if ban_mode else "") + f"\nMotif : {reason}. Cas #{iid}. {action}. Contactez le staff si c'est une erreur."
+        return f"TOV4R • {server} — Avertissement {count}/3" + (f" (timeout au 2e, bannissement au 3e incident en 24 h)" if ban_mode else "") + f"\nMotif : {reason}. Cas #{iid}. {action}. Contactez le staff si c'est une erreur."
     if lang=="darija":
-        return f"TOV4R • {server} — Warning {count}/3" + (" (3 warnings f 24h = ban)" if ban_mode else "") + f"\nSabab: {reason}. Case #{iid}. {action}. Hder m3a staff ila kan ghalat."
-    return f"TOV4R • {server} — Warning {count}/3" + (" (third incident in 24h = ban)" if ban_mode else "") + f"\nReason: {reason}. Case #{iid}. {action}. Contact staff if this was a mistake."
+        return f"TOV4R • {server} — Warning {count}/3" + (" (warn 2 = mute 1 min; warn 3 = ban f 24h)" if ban_mode else "") + f"\nSabab: {reason}. Case #{iid}. {action}. Hder m3a staff ila kan ghalat."
+    return f"TOV4R • {server} — Warning {count}/3" + (" (second incident = 1 min timeout; third in 24h = ban)" if ban_mode else "") + f"\nReason: {reason}. Case #{iid}. {action}. Contact staff if this was a mistake."
 
 class RaidWatch:
     """Track only distinct arrivals in the detected wave and their own new messages."""
@@ -182,6 +188,30 @@ class AutoMod:
         if len(q)>=FLOOD_LIMIT: return "Message flood"
         if fingerprint is not None and sum(h==fingerprint for _,_,h in q)>=REPEAT_LIMIT: return "Repeated messages"
         return None
+    async def second_warning_timeout(self,guild,member,iid):
+        try:
+            live=await guild.fetch_member(member.id)
+            cfg=self.bot.store.config(guild.id)
+            if not cfg["ban_after_3"] or policy_count(self.bot.store,guild.id,live.id,cfg,time.time())!=2 or protected(live):
+                return "removed; warning recorded"
+            me=guild.me
+            if (not me or not me.guild_permissions.moderate_members or
+                    live.guild_permissions.administrator or live.top_role>=me.top_role):
+                return "removed; timeout unavailable (permissions or role hierarchy)"
+            until=discord.utils.utcnow()+timedelta(minutes=1)
+            existing=live.timed_out_until
+            if existing and existing>=until:
+                until=existing
+            else:
+                await live.timeout(until,reason=f"TOV4R AutoMod: second warning; case {iid}")
+            self.bot.store.run("UPDATE automod_incidents SET timeout_until=? WHERE guild=? AND id=?",(until.timestamp(),guild.id,iid))
+            key=(guild.id,live.id)
+            self.samples.pop(key,None)
+            self.pings.pop(key,None)
+            return "timeout 1 min (or existing longer timeout)"
+        except discord.HTTPException:
+            return "removed; timeout refused"
+
     async def handle(self,message,edited=False):
         member=message.author; guild=message.guild
         if protected(member): return False
@@ -198,13 +228,20 @@ class AutoMod:
             except discord.NotFound: return True
             except discord.HTTPException:
                 return True  # No strike or timeout for an unsuccessful deletion.
-            record=incident(self.bot.store,guild.id,member.id,message.channel.id,message.id,reason,time.time())
+            cfg=self.bot.store.config(guild.id)
+            now=time.time()
+            event_time=(message.edited_at if edited else message.created_at) or message.created_at
+            if cfg["ban_after_3"] and second_warning_pending(self.bot.store,guild.id,member.id,event_time.timestamp(),now):
+                return True
+            record=incident(self.bot.store,guild.id,member.id,message.channel.id,message.id,reason,now)
             if record is None: return True
             iid,count=record
             cfg=self.bot.store.config(guild.id)
             strikes=policy_count(self.bot.store,guild.id,member.id,cfg,time.time())
             ban_mode=cfg["ban_after_3"]
             action="removed; warning recorded"
+            if ban_mode and strikes==2:
+                action=await self.second_warning_timeout(guild,member,iid)
             # Notify privately before any removal from the server. Never copy the message.
             try:
                 if ban_mode:

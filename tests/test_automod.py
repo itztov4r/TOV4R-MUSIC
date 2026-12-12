@@ -3,7 +3,12 @@ from store import Store
 from automod import content_reason,incident,escalation,AutoMod,AutoModCommands,policy_count,protected
 import discord
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, AsyncMock
+from datetime import datetime, timezone
+from collections import defaultdict
+import asyncio
+import time
+from automod import second_warning_pending
 
 def make_automod():
     return AutoMod(SimpleNamespace(add_listener=Mock()))
@@ -142,4 +147,37 @@ class AutoModTest(unittest.TestCase):
         self.assertEqual(a.reason(m,cfg,now=33),"Repeated messages")
         m.guild.id=2
         self.assertIsNone(a.reason(m,cfg,now=34))
+        s.db.close()
+
+    def test_second_warning_window_is_persistent_and_scoped(self):
+        s=Store(":memory:")
+        iid,_=incident(s,1,2,3,100,"Message flood",100)
+        s.run("UPDATE automod_incidents SET timeout_until=160 WHERE id=?",(iid,))
+        self.assertTrue(second_warning_pending(s,1,2,110,110))
+        self.assertTrue(second_warning_pending(s,1,2,159,161))
+        self.assertFalse(second_warning_pending(s,1,2,161,161))
+        self.assertFalse(second_warning_pending(s,1,3,110,110))
+        self.assertFalse(second_warning_pending(s,2,2,110,110))
+        s.db.close()
+
+class SecondWarningTest(unittest.IsolatedAsyncioTestCase):
+    async def test_timeout_once_for_second_strike(self):
+        s=Store(":memory:")
+        s.update(1,{"ban_after_3":True})
+        cfg=s.config(1)
+        now=time.time()
+        s.update(1,{"automod_ban_start":int((now-100)*1000)})
+        incident(s,1,2,3,100,"Message flood",now-20)
+        iid,_=incident(s,1,2,3,101,"Message flood",now)
+        guild=SimpleNamespace(id=1,owner_id=99,me=SimpleNamespace(top_role=10,guild_permissions=discord.Permissions(moderate_members=True)))
+        member=SimpleNamespace(id=2,guild=guild,bot=False,top_role=1,guild_permissions=discord.Permissions.none(),timed_out_until=None,timeout=AsyncMock())
+        guild.fetch_member=AsyncMock(return_value=member)
+        a=AutoMod(SimpleNamespace(store=s,add_listener=Mock()))
+        result=await a.second_warning_timeout(guild,member,iid)
+        self.assertIn("timeout 1 min",result)
+        member.timeout.assert_awaited_once()
+        until=member.timeout.await_args.args[0].timestamp()
+        self.assertAlmostEqual(until-time.time(),60,delta=2)
+        self.assertTrue(second_warning_pending(s,1,2,now,time.time()))
+        self.assertFalse(second_warning_pending(s,1,2,until+1,until+1))
         s.db.close()

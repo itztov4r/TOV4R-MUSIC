@@ -97,6 +97,8 @@ class Store:
         # Existing deployments keep their manual backups during this migration.
         if not any(r["name"]=="kind" for r in self.db.execute("PRAGMA table_info(community_backups)")):
             self.db.execute("ALTER TABLE community_backups ADD COLUMN kind TEXT NOT NULL DEFAULT 'manual'")
+        if not any(r["name"]=="timeout_until" for r in self.db.execute("PRAGMA table_info(automod_incidents)")):
+            self.db.execute("ALTER TABLE automod_incidents ADD COLUMN timeout_until REAL NOT NULL DEFAULT 0")
         self.db.commit()
     def run(self, sql, params=()):
         with self.db: return self.db.execute(sql, params)
