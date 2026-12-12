@@ -3,6 +3,10 @@ from store import Store
 from automod import content_reason,incident,escalation,AutoMod,AutoModCommands,policy_count,protected
 import discord
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+def make_automod():
+    return AutoMod(SimpleNamespace(add_listener=Mock()))
 class AutoModTest(unittest.TestCase):
     def test_filters(self):
         s=Store(":memory:")
@@ -23,7 +27,7 @@ class AutoModTest(unittest.TestCase):
         s=Store(":memory:")
         iid,n=incident(s,1,2,3,4,"Message flood",100)
         self.assertEqual(n,1)
-        self.assertIsNone(incident(s,1,2,3,5,"Message flood",110))
+        self.assertIsNone(incident(s,1,2,3,5,"Message flood",109))
         self.assertIsNone(incident(s,1,2,3,4,"Message flood",140))
         self.assertEqual(incident(s,2,2,3,4,"Message flood",140)[1],1)
         s.run("UPDATE automod_incidents SET dismissed=1 WHERE id=?",(iid,))
@@ -69,7 +73,7 @@ class AutoModTest(unittest.TestCase):
         cfg=s.config(1)
         cfg["security_enabled"]=True
         cfg["antispam"]=False
-        a=AutoMod(SimpleNamespace())
+        a=make_automod()
         m=SimpleNamespace(guild=SimpleNamespace(id=1),author=SimpleNamespace(id=2),content="@everyone @here",raw_mentions=[],raw_role_mentions=[],mention_everyone=True,id=100)
         for t in range(5):
             m.id=100+t
@@ -87,21 +91,55 @@ class AutoModTest(unittest.TestCase):
         s.db.close()
     def test_flood_threshold(self):
         s=Store(":memory:")
-        a=AutoMod(SimpleNamespace())
+        a=make_automod()
         m=SimpleNamespace(guild=SimpleNamespace(id=1),author=SimpleNamespace(id=2),content="",raw_mentions=[],raw_role_mentions=[],mention_everyone=False)
-        for t in range(14):
+        for t in range(7):
             m.content=str(t)
+            m.id=t
             self.assertIsNone(a.reason(m,s.config(1),now=t/2))
-        m.content="14"
-        self.assertEqual(a.reason(m,s.config(1),now=7),"Message flood")
+        m.content="7"
+        m.id=7
+        self.assertEqual(a.reason(m,s.config(1),now=3.5),"Message flood")
         s.db.close()
 
     def test_flood_and_repetition(self):
         s=Store(":memory:")
-        a=AutoMod(SimpleNamespace())
+        a=make_automod()
         m=SimpleNamespace(guild=SimpleNamespace(id=1),author=SimpleNamespace(id=2),content="Repeated long message",raw_mentions=[],raw_role_mentions=[],mention_everyone=False)
-        for t in range(5): self.assertIsNone(a.reason(m,s.config(1),now=t))
-        self.assertEqual(a.reason(m,s.config(1),now=5),"Repeated messages")
-        self.assertIsNone(a.reason(m,s.config(1),edited=True,now=6))
+        for t in range(3):
+            m.id=t
+            self.assertIsNone(a.reason(m,s.config(1),now=t))
+        self.assertIsNone(a.reason(m,s.config(1),now=2.5)) # duplicate event
+        m.id=3
+        self.assertEqual(a.reason(m,s.config(1),now=3),"Repeated messages")
+        self.assertIsNone(a.reason(m,s.config(1),edited=True,now=4))
         self.assertEqual({c.name for c in AutoModCommands.__cog_app_commands__},{"mod_history","mod_dismiss"})
+        s.db.close()
+
+    def test_sustained_spam_strikes_faster_but_not_instantly(self):
+        s=Store(":memory:")
+        cfg={"ban_after_3":True,"automod_ban_start":90000}
+        self.assertEqual(incident(s,1,2,3,100,"Repeated messages",100)[1],1)
+        self.assertIsNone(incident(s,1,2,3,101,"Message flood",109.9))
+        self.assertEqual(incident(s,1,2,3,102,"Message flood",110)[1],2)
+        self.assertEqual(incident(s,1,2,3,103,"Message flood",120)[1],3)
+        self.assertEqual(policy_count(s,1,2,cfg,120),3)
+        self.assertIsNone(incident(s,1,2,3,104,"Mass mentions",130))
+        s.db.close()
+
+    def test_short_repeat_and_expiry(self):
+        s=Store(":memory:")
+        cfg=s.config(1)
+        a=make_automod()
+        m=SimpleNamespace(guild=SimpleNamespace(id=1),author=SimpleNamespace(id=2),content="spam",raw_mentions=[],raw_role_mentions=[],mention_everyone=False)
+        for t in (0,10,20,30):
+            m.id=t
+            self.assertIsNone(a.reason(m,cfg,now=t))
+        for t in (31,32):
+            m.id=t
+            self.assertIsNone(a.reason(m,cfg,now=t))
+        m.id=33
+        self.assertEqual(a.reason(m,cfg,now=33),"Repeated messages")
+        m.guild.id=2
+        self.assertIsNone(a.reason(m,cfg,now=34))
         s.db.close()

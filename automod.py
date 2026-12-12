@@ -16,9 +16,12 @@ RETENTION=30*WINDOW
 PING_WINDOW=60
 PING_LIMIT=6
 MENTION_LIMIT=12
-FLOOD_LIMIT=15
-REPEAT_LIMIT=6
-SPAM_WINDOW=10
+FLOOD_LIMIT=8
+REPEAT_LIMIT=4
+SPAM_WINDOW=8
+SPAM_WARN_COOLDOWN=10
+OTHER_WARN_COOLDOWN=30
+SPAM_REASONS=('Message flood','Repeated messages')
 INVITE=re.compile(r"(?:discord\.gg/|discord(?:app)?\.com/invite/)",re.I)
 LINK=re.compile(r"(?:https?://|www\.)\S+",re.I)
 
@@ -37,10 +40,11 @@ def escalation(count):
     return 5 if count>=5 else 1 if count>=3 else 0
 
 def incident(store,guild,user,channel,message,reason,now):
-    """At most one counted incident per member per 30 seconds; each message once."""
+    """Count ongoing flood/repetition faster; keep other filters at 30 seconds."""
+    cooldown=SPAM_WARN_COOLDOWN if reason in SPAM_REASONS else OTHER_WARN_COOLDOWN
     with store.db:
         if store.db.execute("SELECT 1 FROM automod_incidents WHERE guild=? AND message=?",(guild,message)).fetchone(): return None
-        if store.db.execute("SELECT 1 FROM automod_incidents WHERE guild=? AND user=? AND at>? LIMIT 1",(guild,user,now-30)).fetchone(): return None
+        if store.db.execute("SELECT 1 FROM automod_incidents WHERE guild=? AND user=? AND at>? LIMIT 1",(guild,user,now-cooldown)).fetchone(): return None
         cur=store.db.execute("INSERT INTO automod_incidents(guild,user,channel,message,reason,at,action) VALUES(?,?,?,?,?,?,'removed')",(guild,user,channel,message,reason,now))
         n=store.db.execute("SELECT COUNT(*) n FROM automod_incidents WHERE guild=? AND user=? AND at>? AND dismissed=0",(guild,user,now-WINDOW)).fetchone()["n"]
         return cur.lastrowid,n
@@ -100,7 +104,7 @@ class RaidWatch:
         if any(m == mid for _, m, _ in q):
             return False
         normalized = " ".join(content.casefold().split())
-        fp = hash(normalized) if len(normalized) >= 12 else None
+        fp = hash(normalized) if len(normalized) >= 3 else None
         q.append((now, mid, fp))
         return len(q) >= FLOOD_LIMIT or (fp is not None and sum(x == fp for _, _, x in q) >= REPEAT_LIMIT)
 
@@ -170,11 +174,13 @@ class AutoMod:
         q=self.samples[key]
         # Compare in memory only, using process-local hashes; no stored content.
         normalized=" ".join(message.content.casefold().split())
-        fingerprint=hash(normalized) if len(normalized)>=12 else None
-        q.append((now,fingerprint))
+        fingerprint=hash(normalized) if len(normalized)>=3 else None
         while q and now-q[0][0]>SPAM_WINDOW: q.popleft()
+        if any(mid==message.id for _,mid,_ in q): return None
+        q.append((now,message.id,fingerprint))
+        while len(q)>FLOOD_LIMIT: q.popleft()
         if len(q)>=FLOOD_LIMIT: return "Message flood"
-        if fingerprint is not None and sum(h==fingerprint for _,h in q)>=REPEAT_LIMIT: return "Repeated messages"
+        if fingerprint is not None and sum(h==fingerprint for _,_,h in q)>=REPEAT_LIMIT: return "Repeated messages"
         return None
     async def handle(self,message,edited=False):
         member=message.author; guild=message.guild
