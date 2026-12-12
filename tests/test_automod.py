@@ -181,3 +181,35 @@ class SecondWarningTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(second_warning_pending(s,1,2,now,time.time()))
         self.assertFalse(second_warning_pending(s,1,2,until+1,until+1))
         s.db.close()
+
+class BroadcastSpamTest(unittest.TestCase):
+    def test_many_broadcasts_in_one_message(self):
+        s=Store(":memory:")
+        cfg=s.config(1)
+        cfg["security_enabled"]=True
+        cfg["antispam"]=False
+        a=make_automod()
+        m=SimpleNamespace(guild=SimpleNamespace(id=1),author=SimpleNamespace(id=2),content="@everyone "*5,raw_mentions=[],raw_role_mentions=[],mention_everyone=True,id=100)
+        self.assertIsNone(a.reason(m,cfg,now=1))
+        m.content="@everyone "*6
+        m.id=101
+        self.assertEqual(a.reason(m,cfg,now=2),"Mass mentions")
+        m.content=("@everyone @here\n"*40).strip()
+        m.mention_everyone=False
+        m.id=102
+        self.assertEqual(a.reason(m,cfg,now=3),"Mass mentions")
+        self.assertEqual(a.reason(m,cfg,edited=True,now=4),"Mass mentions")
+        cfg["security_enabled"]=False
+        self.assertIsNone(a.reason(m,cfg,now=5))
+        s.db.close()
+
+    def test_nonpinging_examples_are_not_spam(self):
+        s=Store(":memory:")
+        cfg=s.config(1)
+        cfg["security_enabled"]=True
+        self.assertIsNone(content_reason(cfg,"Please avoid "+("@everyone "*7)))
+        self.assertIsNone(content_reason(cfg,"```\n"+("@everyone "*7)+"\n```",mass=True))
+        self.assertIsNone(content_reason(cfg,("\\@everyone "*7),mass=True))
+        self.assertIsNone(content_reason(cfg,"@everyone meeting at 8",mass=True))
+        self.assertEqual(content_reason(cfg,"Stop "+("@here "*6),mass=True),"Mass mentions")
+        s.db.close()

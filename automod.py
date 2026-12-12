@@ -27,9 +27,16 @@ LINK=re.compile(r"(?:https?://|www\.)\S+",re.I)
 
 def content_reason(cfg,text,mentions=0,mass=False):
     words=[w.strip().casefold() for w in cfg["blocked_words"].split(",") if w.strip()]
-    # Only actual repeated broadcast messages trigger the everyone/here filter.
-    # A single broadcast, including explanations of the rules, is not a strike.
-    if cfg["security_enabled"] and mentions>=MENTION_LIMIT: return "Mass mentions"
+    # Count repeated broadcast tokens within a single message too.
+    # Ignore code examples and escaped tokens; non-pinging text only triggers
+    # when the message consists of repeated broadcast tokens.
+    if cfg["security_enabled"]:
+        if mentions>=MENTION_LIMIT: return "Mass mentions"
+        visible=re.sub(r"```[\s\S]*?```|`[^`\n]*`","",text)
+        broadcast=re.compile(r"(?<!\\)(?<!\w)@(?:everyone|here)\b")
+        if len(broadcast.findall(visible))>=PING_LIMIT:
+            if mass or not broadcast.sub("",visible).strip():
+                return "Mass mentions"
     folded=text.casefold()
     if any(re.search(r"(?<!\w)"+re.escape(w)+r"(?!\w)",folded) for w in words): return "Blocked word"
     if cfg["anti_invites"] and INVITE.search(text): return "Discord invite"
@@ -169,8 +176,8 @@ class AutoMod:
         key=(message.guild.id,message.author.id)
         reason=content_reason(cfg,message.content,len(set(message.raw_mentions))+len(set(message.raw_role_mentions)),message.mention_everyone)
         if cfg["security_enabled"] and message.mention_everyone and not edited:
-            # Discord counts a broadcast per message, not each literal token.
-            # Edits do not generate a new broadcast strike.
+            # Also count distinct messages that trigger real broadcasts.
+            # Edits do not count as additional broadcasts in this rolling window.
             p=self.pings[key]
             while p and now-p[0][0]>PING_WINDOW: p.popleft()
             if all(mid!=message.id for _,mid in p): p.append((now,message.id))
