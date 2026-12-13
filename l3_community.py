@@ -994,7 +994,7 @@ class L3Community(commands.Cog):
             try:
                 line = await agent.response_text({"model":agent.model,"store":False,"max_output_tokens":100,
                     "instructions":"Write one short playful Moroccan Darija news headline in Arabic script for a teen gaming group. Only a light joke about chat or microphones. No people, invented events, numbers, links, insults or mentions.",
-                    "input":f"Chat participation points {chat}, voice points {voice}"})
+                    "input":f"Chat points {chat}, voice points {voice}, tournament signups {len(self.get('cup8',{}).get('p',[]))}. Use playful gaming commentary."})
                 if 3 <= len(line) <= 100 and not re.search(r"[@<>#\d]|https|\n",line):
                     return line
             except Exception as error:
@@ -1008,13 +1008,20 @@ class L3Community(commands.Cog):
             counts = {r["kind"]:r["n"] for r in self.store.all("SELECT kind,SUM(total) n FROM l3_activity WHERE day=? GROUP BY kind",(day,))}
             chat,voice = counts.get("chat",0),counts.get("voice",0)
             text = f"💬 {chat} نقطة مشاركة فالشات\n🎙️ {voice} نقطة فالفوكال"
-            if self.get("daily_dm") != day and await self.bot.guard_send(L3_ID,{"alert":"حصيلة اليوم • "+text}):
+            insight=self.bot.arena.insight() if hasattr(self.bot,'arena') else ''
+            if self.get("daily_dm") != day and await self.bot.guard_send(L3_ID,{"alert":("حصيلة اليوم • "+text+"\n"+insight)[:190]}):
                 self.put("daily_dm",day)
             if chat or voice:
                 channel = guild.get_channel(L3_NEWS)
                 if not channel or not public_access(self.bot,guild,channel):
                     return
                 card = discord.Embed(title=await self.headline(chat,voice),description=text,colour=0x875BFC)
+                cup=self.get("cup8",{})
+                if cup and not cup.get("done"):
+                    card.add_field(name="🏆 "+cup["game"],value=f"{len(cup['p'])}/8 فالبطولة • <#{EVENTS_ID}>")
+                entrants=self.store.one("SELECT COUNT(*) n FROM l7_entries WHERE kind='clips' AND closed=0")["n"]
+                if entrants:
+                    card.add_field(name="🎬 كليبات التصويت",value=str(entrants))
                 card.set_author(name="L3CHRAN NEWS • حصيلة النهار")
                 card.set_footer(text="نقطة كل 30 ثانية للشات وكل 10 دقايق لدخول الفوكال")
                 await send_news(channel,card,day,chat,voice)
