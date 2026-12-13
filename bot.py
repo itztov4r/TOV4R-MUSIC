@@ -107,6 +107,9 @@ class Community(commands.Bot):
         await self.add_cog(DeveloperEdition(self))
         from ai_agent import AIAgent
         await self.add_cog(AIAgent(self))
+        from l3_community import L3Community
+        self.l3 = L3Community(self)
+        await self.add_cog(self.l3)
         from community_social import CommunitySocial, SocialView
         await self.add_cog(CommunitySocial(self))
         for r in self.store.all("SELECT * FROM community_posts WHERE closed=0"):
@@ -446,6 +449,7 @@ class Community(commands.Bot):
         if not isinstance(message.author,discord.Member): return
         cfg=self.store.config(message.guild.id)
         if await self.automod.handle(message): return
+        self.l3.count(message.author,message.channel,"chat")
         if message.content.startswith('.'):
             if server_owner(message.guild,message.author):
                 await self.process_commands(message)
