@@ -1,5 +1,7 @@
 """Bounded guild-scoped moderation; opt-in three-strike bans, no stored message content."""
 import re
+import unicodedata
+from urllib.parse import urlsplit
 import os
 import time
 import logging
@@ -24,6 +26,32 @@ OTHER_WARN_COOLDOWN=30
 SPAM_REASONS=('Message flood','Repeated messages')
 INVITE=re.compile(r"(?:discord\.gg/|discord(?:app)?\.com/invite/)",re.I)
 LINK=re.compile(r"(?:https?://|www\.)\S+",re.I)
+
+def scam_link(text):
+    """Match Discord lookalike domains and gift claims. Never visit user URLs."""
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    normalized = re.sub(r"[\u200b-\u200f\ufeff]", "", normalized)
+    lure = re.search(r"\b(?:free\s+nitro|nitro\s+(?:free|gift|giveaway)|claim\s+(?:your\s+)?nitro)\b|نيترو مجاني", normalized)
+    for match in re.finditer(r"(?:https?://|www\.)[^\s<>]+", normalized):
+        url = match.group().rstrip(").,!?]}")
+        try:
+            host = urlsplit(url if "://" in url else "https://" + url).hostname
+            if not host:
+                continue
+            host = host.rstrip(".").encode("idna").decode("ascii")
+        except (ValueError, UnicodeError):
+            continue
+        if any(host == root or host.endswith("." + root) for root in
+               ("discord.com", "discord.gg", "discord.gift", "discordapp.com", "discordapp.net", "discordstatus.com")):
+            continue
+        brand = host.translate(str.maketrans({"0":"o","1":"i","l":"i"}))
+        if (host.startswith(("discord.com.", "discord.gift.", "discord.gg."))
+                or re.match(r"^(?:www\.)?(?:discord|discorci|disgord)[.-](?:gift|nitro|login|verify|promo|bonus|giveaway)", brand)
+                or re.fullmatch(r"(?:www\.)?discord\.(?:com|gg|gift)", brand)
+                or (lure and any(token in host for token in ("nitro", "gift", "discord", "claim", "bonus")))):
+            return True
+    return False
+
 
 def content_reason(cfg,text,mentions=0,mass=False):
     words=[w.strip().casefold() for w in cfg["blocked_words"].split(",") if w.strip()]
@@ -227,6 +255,20 @@ class AutoMod:
                 and self.raid.spam(member.id, member.joined_at, message.id, message.content, time.monotonic())):
             if await self.ban_raid_spammer(member):
                 return True
+        if guild.id == 1575858038676521082 and cfg["security_enabled"] and scam_link(message.content):
+            try:
+                await message.delete()
+                result = "تحيدات الرسالة"
+            except discord.NotFound:
+                return True
+            except discord.HTTPException:
+                result = "تعذّر الحذف، راجع القناة"
+            key = ("scam", guild.id, member.id)
+            if self.bot.security.alerted.get(key, float("-inf")) + 60 <= time.monotonic():
+                self.bot.security.alerted[key] = time.monotonic()
+                detail = f"@{discord.utils.escape_markdown(member.name)} · {message.channel.mention} · {result}"
+                await self.bot.security_alert(guild, "Anti-Scam • رابط مشبوه", detail)
+            return True
         reason=self.reason(message,cfg,edited)
         if not reason: return False
         async with self.bot.locks[("automod",guild.id,member.id)]:
