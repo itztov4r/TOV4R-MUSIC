@@ -110,6 +110,9 @@ class Community(commands.Bot):
         from l3_community import L3Community
         self.l3 = L3Community(self)
         await self.add_cog(self.l3)
+        from arena8 import Arena
+        self.arena = Arena(self)
+        await self.add_cog(self.arena)
         from community_social import CommunitySocial, SocialView
         await self.add_cog(CommunitySocial(self))
         for r in self.store.all("SELECT * FROM community_posts WHERE closed=0"):
@@ -302,6 +305,11 @@ class Community(commands.Bot):
             e=embed(title+' '+member.display_name,text); e.colour=discord.Colour(colour); e.set_thumbnail(url=member.display_avatar.url); e.set_image(url='attachment://welcome.png')
             try:
                 if c.permissions_for(member.guild.me).attach_files:
+                    if member.guild.id==1575858038676521082 and not self.security.paused(member.guild.id):
+                        try:
+                            data=await self.arena.card(member)
+                        except Exception:
+                            log.exception("L3 V8 welcome fallback")
                     await c.send(embed=e,file=discord.File(data,filename='welcome.png'))
                 else:
                     e.set_image(url=None)
