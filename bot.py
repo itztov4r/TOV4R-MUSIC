@@ -460,7 +460,7 @@ def news_card(guild, counts=None):
 
 
 async def prepare_news(guild):
-    channels = await guild.fetch_channels()
+    channels = guild.channels
     if any(c.name == NEWS_NAME for c in channels):
         logging.warning("NEWS existing channel, skipping creation")
         return
