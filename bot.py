@@ -44,7 +44,10 @@ class Monitor(discord.Client):
                 if packet.get("kind") == "heartbeat":
                     self.guard_peer = time.monotonic()
                 elif isinstance(packet.get("alert"), str) and packet["alert"]:
-                    state.log("guard", "🚨 Tov4r Bot · " + packet["alert"][:190])
+                    if packet["alert"].startswith("حصيلة اليوم • "):
+                        state.log("daily", packet["alert"].removeprefix("حصيلة اليوم • ")[:500])
+                    else:
+                        state.log("guard", "🚨 Tov4r Bot · " + packet["alert"][:190])
                 else:
                     raise web.HTTPBadRequest()
                 return web.Response(text="ack")
@@ -238,9 +241,16 @@ async def gadha(i: discord.Interaction, numero: int):
     if await owner(i):
         await i.response.send_message(state.approve(numero), ephemeral=True)
 
+async def known_channels(guild):
+    try:
+        return await guild.fetch_channels()
+    except discord.InvalidData:
+        return guild.channels
+
+
 async def execute(guild, pid, room):
     # Fetch current channels before retrying a job interrupted after creation.
-    channels = await guild.fetch_channels()
+    channels = await known_channels(guild)
     cls = discord.VoiceChannel if room == "gaming-night" else discord.TextChannel
     channel = next((c for c in channels if isinstance(c, cls) and c.name == room), None)
     if channel:
@@ -262,6 +272,7 @@ def news_item(kind, detail):
     if kind in ("audit", "guard") and body and "**" in first:
         return first.replace("**", ""), body
     sections = {
+        "daily": "🗞️ حصيلة اليوم • نقط المشاركة",
         "guard": "🚨 تنبيه الحماية", "join": "👋 وجه جديد وسط العشران",
         "leave": "📤 مغادرة السيرفر", "message": "💬 آخر أخبار الشات",
         "suggestion": "💡 اقتراح اليوم", "result": "📢 مستجدات السيرفر",
@@ -341,7 +352,7 @@ async def apply_room(guild, layout, request):
     perms = category.permissions_for(guild.me)
     if not (category.permissions_for(audience(guild)).view_channel and perms.view_channel and perms.manage_channels):
         return "permission denied"
-    if any(c.name.casefold() == name for c in await guild.fetch_channels()):
+    if any(c.name.casefold() == name for c in await known_channels(guild)):
         return "already exists"
     create = guild.create_voice_channel if kind == "voice" else guild.create_text_channel
     created = await create(name, category=category, reason="L3CHRAN approved room request")
@@ -381,7 +392,7 @@ async def report_ready():
     await client.wait_until_ready()
 
 
-@tasks.loop(seconds=15)
+@tasks.loop(seconds=3)
 async def worker():
     guild = client.get_guild(scope.id)
     if not guild or guild.unavailable:
@@ -433,7 +444,7 @@ news_counts = {"chat": 0, "voice": 0}
 def news_source(channel):
     if not channel or channel.guild.id != NEWS_GUILD or channel.guild.id != scope.id:
         return False
-    if channel.name not in {"💬・general", "🇲🇦・darija", "🎮・gaming", "📸・media", "🌍・Earth", "🤖・AI Voice"}:
+    if channel.name not in {"💬・general", "🇲🇦・darija", "🎮・gaming", "📸・media", "🎬・clips", "🌍・Earth", "🤖・AI Voice"}:
         return False
     permissions = channel.permissions_for(audience(channel.guild))
     return permissions.view_channel and (permissions.connect if isinstance(channel, discord.VoiceChannel) else permissions.send_messages)
