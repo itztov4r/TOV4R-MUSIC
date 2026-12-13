@@ -292,18 +292,25 @@ def bulletin(guild, rows):
     return card, included
 
 
+def audience(guild):
+    roles = [role for role in guild.roles if role.name == "TOV4R Access" and not role.managed
+             and role.permissions.value == discord.Permissions(view_channel=True).value]
+    return roles[0] if len(roles) == 1 else guild.default_role
+
+
 def public_layout(guild):
+    viewer = audience(guild)
     layout = []
     for category, channels in guild.by_category():
         visible = []
         for channel in channels:
-            public = channel.permissions_for(guild.default_role)
+            public = channel.permissions_for(viewer)
             if not public.view_channel or not channel.permissions_for(guild.me).view_channel:
                 continue
             voice = isinstance(channel, (discord.VoiceChannel, discord.StageChannel))
             visible.append([channel.name, str(channel.type), public.connect if voice else public.send_messages])
         if visible:
-            show = category and category.permissions_for(guild.default_role).view_channel and category.permissions_for(guild.me).view_channel
+            show = category and category.permissions_for(viewer).view_channel and category.permissions_for(guild.me).view_channel
             layout.append([category.name if show else None, visible])
     return layout
 
@@ -327,7 +334,7 @@ async def apply_room(guild, layout, request):
         return "ambiguous category"
     category = categories[0]
     perms = category.permissions_for(guild.me)
-    if not (category.permissions_for(guild.default_role).view_channel and perms.view_channel and perms.manage_channels):
+    if not (category.permissions_for(audience(guild)).view_channel and perms.view_channel and perms.manage_channels):
         return "permission denied"
     if any(c.name.casefold() == name for c in await guild.fetch_channels()):
         return "already exists"
@@ -348,7 +355,7 @@ async def report():
         counts = dict(state.db.execute(
             "SELECT kind,count(*) FROM events WHERE ts>=unixepoch()-86400 AND kind IN ('message','voice_join','voice_leave','audit') GROUP BY kind"
         ))
-        print("L3_ACTIVITY", key, json.dumps([guild.member_count, counts]), flush=True)
+        print("L3_ACTIVITY", key, json.dumps([guild.member_count, counts, audience(guild).name]), flush=True)
         if getattr(client, "last_layout", None) != key:
             for index, (category, channels) in enumerate(layout):
                 for offset in range(0, len(channels), 6):
