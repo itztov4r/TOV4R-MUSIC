@@ -240,6 +240,54 @@ async def execute(guild, pid, room):
     channel = await create(room, reason=f"tov4r approved proposal #{pid}")
     return f"تخلق {channel.mention}"
 
+def news_item(kind, detail):
+    first, _, body = detail.partition("\n")
+    if kind in ("voice_join", "voice_leave") and body.startswith("العضو "):
+        user, _, room = body.removeprefix("العضو ").partition("\n")
+        if room.startswith("الروم "):
+            name = room.removeprefix("الروم ")
+            if kind == "voice_leave":
+                return "🎙️ نهاية البث", f"**{user}** خرج من **{name}**."
+            return "🎙️ التحاق بالفوكال", f"**{user}** دخل لـ **{name}**."
+        return "🔄 حركة فالفوكالات", f"**{user}** بدّل البلاصة\n{room}"
+    if kind in ("audit", "guard") and body and "**" in first:
+        return first.replace("**", ""), body
+    sections = {
+        "guard": "🚨 تنبيه الحماية", "join": "👋 وجه جديد وسط العشران",
+        "leave": "📤 مغادرة السيرفر", "message": "💬 آخر أخبار الشات",
+        "suggestion": "💡 اقتراح اليوم", "result": "📢 مستجدات السيرفر",
+    }
+    return sections.get(kind, "📰 آخر المستجدات"), detail
+
+
+def bulletin(guild, rows):
+    urgent = rows[0][2] == "guard"
+    card = discord.Embed(title="🔴 عاجل | تنبيه الحماية" if urgent else "🎙️ آش واقع عند العشران؟",
+                         colour=0xE32439 if urgent else 0x8055EF)
+    card.set_author(name="L3CHRAN NEWS", icon_url=str(guild.icon.url) if guild.icon else None)
+    card.set_footer(text="L3CHRAN • نشرة خاصة بمول السيرفر")
+    included = []
+    size = 200
+    for event_id, ts, kind, detail in rows:
+        if (kind == "guard") != urgent:
+            break
+        headline, body = news_item(kind, detail)
+        if len(headline.encode("utf-16-le")) > 380:
+            body = headline + "\n" + body
+            headline = "📢 تحديث فالسيرفر"
+        title = headline
+        body = f"<t:{ts}:t>  ·  {body}"
+        length = len((title + body).encode("utf-16-le")) // 2
+        if size + length > 5800:
+            break
+        card.add_field(name=title, value=body[:500], inline=False)
+        if len(body) > 500:
+            card.add_field(name="↳ تتمة", value=body[500:], inline=False)
+        size += length + 10
+        included.append((event_id,))
+    return card, included
+
+
 @tasks.loop(seconds=15)
 async def worker():
     guild = client.get_guild(scope.id)
@@ -268,25 +316,17 @@ async def worker():
         proposal = state.propose()
         if proposal.startswith("#"):
             state.log("suggestion", proposal + " · /gadha")
-    rows = db.execute("SELECT id,ts,detail FROM events WHERE sent=0 ORDER BY (kind='guard') DESC, id LIMIT 8").fetchall()
+    rows = db.execute("SELECT id,ts,kind,detail FROM events WHERE sent=0 ORDER BY (kind='guard') DESC, id LIMIT 8").fetchall()
     if rows:
-        batch = []
-        size = 0
-        for row in rows:
-            length = len(f"<t:{row[1]}:t> {row[2]}".encode("utf-16-le")) // 2 + 2
-            if batch and size + length > 1950:
-                break
-            batch.append(row)
-            size += length
-        rows = batch
+        card, included = bulletin(guild, rows)
         try:
             recipient = client.get_user(guild.owner_id) or await client.fetch_user(guild.owner_id)
-            await recipient.send("\n\n".join(f"<t:{ts}:t> {d}" for _, ts, d in rows))
+            await recipient.send(embed=card)
         except discord.HTTPException:
             logging.warning("Owner DM unavailable. Events retained.")
             return
         with db:
-            db.executemany("UPDATE events SET sent=1 WHERE id=?", [(i,) for i, _, _ in rows])
+            db.executemany("UPDATE events SET sent=1 WHERE id=?", included)
 
 @worker.before_loop
 async def ready():
