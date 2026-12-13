@@ -13,8 +13,16 @@ NONE=discord.AllowedMentions.none()
 SLOT=2700
 ROTATION=('Free Fire','CS2','VALORANT')
 
-def picture(data,name,stats):
-    im=Image.new('RGB',(960,340),'#181129')
+ITEMS={
+    'Aurora':('bg',80,'#073e43'),'Sunset':('bg',80,'#54162d'),'Glacier':('bg',80,'#102d61'),
+    'Captain':('title',50,''),'Playmaker':('title',50,''),'MVP':('title',50,'')}
+
+def rank9(w):
+    return next(name for n,name in [(20,'Legend'),(12,'Diamond'),(6,'Gold'),(3,'Silver'),(0,'Bronze')] if w>=n)
+
+def picture(data,name,stats,styles=None,ranked=None):
+    styles=styles or {}
+    im=Image.new('RGB',(960,340),ITEMS.get(styles.get('bg'),(0,0,'#181129'))[2])
     d=ImageDraw.Draw(im)
     for k in range(9):
         x=740+k*23
@@ -29,7 +37,7 @@ def picture(data,name,stats):
         while size>18 and d.textlength(t,font=ImageFont.load_default(size=size))>600:
             size-=2
         d.text((300,y),t,font=ImageFont.load_default(size=size),fill=color)
-    line(55,'L3CHRAN    /    '+('PLAYER CARD' if stats else 'WELCOME'),24,'#ff8095')
+    line(55,'L3CHRAN    /    '+((styles.get('title','PLAYER')+'   /   '+(ranked or 'Bronze')) if stats else 'WELCOME'),24,'#ff8095')
     line(107,'@'+name,48,'white')
     if stats:
         lv,rank,mins,rep=stats
@@ -120,7 +128,7 @@ FAQ=[
 ('بطول tournoi cup tournament ff free fire','بطولة السبت 20:00 بتوقيت باريس. تسجّل من Events، 4 حتى 8 لاعبين، 2 ضد 2. الكابتن الأول فكل فريق كيأكد الرابح.'),
 ('كلان clan team','من لوحة V8 اختار كلاني باش تنشئ كلان أو تشوف الكود. الدخول بالكود، حتى 12 عضو.'),
 ('سكواد squad match لعب role رول','من squad اختار لعبتك باش تبان ساعة. زر لقالي شريك كيقلب على لاعب من نفس اللائحة، ورولات الألعاب اختيارية.'),
-('coins coin نقط فلوس wallet shop','شوف /wallet و /shop. تحديات News فيها 35 Coins فالنهار، والستريك 30 كل 7 أيام.'),
+('coins coin نقط فلوس wallet shop','شوف /wallet و /shop. تحديات News فيها 45 Coins فالنهار، والستريك 30 كل 7 أيام.'),
 ('كليب clip suggestion اقتراح','طلّع فيديو فـ clips قبل نهاية الأحد. الاقتراحات فـ suggestions والتصويت 72 ساعة.'),
 ('عيد birthday profil بروفايل','عيد الميلاد اختياري فلوحة السكواد، الإلغاء بخانة خاوية. البطاقة من لوحة V8 والإنجازات فـ /profile.'),
 ('voice صوت فوكال','دخل لـ Create your room باش تفتح روم مؤقتة. الروم الخاوية كتتمسح بوحدها.')]
@@ -148,7 +156,222 @@ class Arena(commands.Cog):
         self.get,self.put=bot.l3.get,bot.l3.put
         self.role_lock=asyncio.Lock()
         self.images=asyncio.Semaphore(2)
+        self.setup9()
         self.loop.start()
+
+    @staticmethod
+    def scope(c,ts):
+        return min(3,max(-1,int((ts-c['start'])//SLOT)))+1
+
+    def setup9(self):
+        for sql in (
+            "l9_matches(kind TEXT,stamp INTEGER,matchno INTEGER,player INTEGER,partner INTEGER,enemy1 INTEGER,enemy2 INTEGER,won INTEGER,game TEXT,PRIMARY KEY(kind,stamp,matchno,player))",
+            "l9_items(person INTEGER,item TEXT,active INTEGER,PRIMARY KEY(person,item))",
+            "l9_pairs(a INTEGER,b INTEGER,sender INTEGER,accepted INTEGER,at REAL,last_invite REAL DEFAULT 0,PRIMARY KEY(a,b))"):
+            self.store.run("CREATE TABLE IF NOT EXISTS "+sql)
+        self.store.run("CREATE INDEX IF NOT EXISTS l9_by_player ON l9_matches(player,stamp)")
+        self.store.run("CREATE INDEX IF NOT EXISTS l9_by_date ON l9_matches(stamp)")
+        if not self.get('launched9'):
+            self.put('launched9',time.time())
+
+    def archive(self,c,kind):
+        if not c.get('matches'): return
+        with self.store.db as db:
+            for n,m in enumerate(c['matches']):
+                if 'winner' not in m: continue
+                a,b=m['pair']
+                for x,y in ((a,b),(b,a)):
+                    for j,p in enumerate(c['teams'][x]):
+                        db.execute("INSERT OR IGNORE INTO l9_matches VALUES(?,?,?,?,?,?,?,?,?)",
+                            (kind,c['start'],n,p,c['teams'][x][1-j],*c['teams'][y],int(x==m['winner']),c['game']))
+
+    def record(self,uid):
+        r=self.store.one("SELECT COUNT(*) n,COALESCE(SUM(won),0) w FROM l9_matches WHERE player=?",(uid,))
+        return r['n'],r['w'],rank9(r['w'])
+
+    def history(self,uid):
+        n,w,rank=self.record(uid)
+        lines=[f"🏅 **{rank}** • {w} ربحات من {n} ماتشات","Bronze 0 · Silver 3 · Gold 6 · Diamond 12 · Legend 20","آخر 10 ماتشات مؤكدة"]
+        for r in self.store.all("SELECT * FROM l9_matches WHERE player=? ORDER BY stamp DESC,matchno DESC LIMIT 10",(uid,)):
+            result="✅" if r['won'] else "❌"
+            lines.append(f"{result} <t:{r['stamp']}:d> • {r['game']} {r['kind']} • مع <@{r['partner']}> ضد <@{r['enemy1']}> و <@{r['enemy2']}>")
+        return "\n".join(lines)
+
+    def enroll(self,c,person,action):
+        if time.time()>=c["start"]: return "تسدّ التسجيل."
+        for group in c['groups'].values():
+            if person in group:
+                if action=='cancel':
+                    group.remove(person)
+                    return "تلغى التسجيل."
+                return "راك مسجّل."
+        if action=='cancel': return "ما مسجّلش."
+        clan=next((v['name'] for v in self.get('clans8',{}).values() if person in v['members']),None)
+        if not clan: return "دخل لكلان من Gaming Hub أولا."
+        group=c['groups'].get(clan,[])
+        if len(group)>=2: return "الكلان ديالك عندو جوج لاعبين."
+        if not group and sum(bool(v) for v in c['groups'].values())>=4:
+            return "كملو 4 كلانات."
+        c['groups'][clan]=group+[person]
+        return "تسجّلتي مع "+clan+" • خاص جوج لاعبين من نفس الكلان."
+
+    async def wars(self,g,now):
+        events=g.get_channel(EVENTS_ID)
+        if not events or not public_access(self.bot,g,events): raise ValueError('Events unavailable')
+        ts=now.timestamp()
+        c=self.get('war9')
+        if not c or (c.get('posted') and ts>=c['start']+SLOT*3):
+            date=now.date()+timedelta(days=(4-now.weekday())%7)
+            start=datetime(date.year,date.month,date.day,20,tzinfo=PARIS)
+            if now>=start+timedelta(seconds=SLOT*3): start+=timedelta(days=7)
+            seq=self.get('war_seq',0)
+            c=dict(start=int(start.timestamp()),game=ROTATION[seq%3],groups={},p=[])
+            self.put('war_seq',seq+1)
+        if 'teams' not in c:
+            valid={v['name']:v['members'] for v in self.get('clans8',{}).values()}
+            c['groups']={k:[u for u in group if u in valid.get(k,[]) and g.get_member(u)] for k,group in c['groups'].items()}
+            c['groups']={k:v for k,v in c['groups'].items() if v}
+            if ts>=c['start']:
+                c['names']=[k for k,v in c['groups'].items() if len(v)==2]
+                c['p']=[uid for k in c['names'] for uid in c['groups'][k]]
+                schedule(c)
+        if 'teams' in c and all(ts>=m['at']+SLOT or 'winner' in m for m in c['matches']): c['done']=True
+        self.put('war9',c)
+        self.archive(c,"Clan")
+        title,body,items=display(c,ts)
+        title=title.replace("L3 Cup","Clan Wars")
+        if "teams" not in c:
+            body=f"⚔️ <t:{c['start']}:F> • من 2 حتى 4 كلانات. كل لاعب يسجّل راسو، جوج من كل كلان. الأول كابتن. كل جولة 45 دقيقة.\n"
+            body+="\n".join(k+" • "+" ".join(f"<@{u}>" for u in v) for k,v in c['groups'].items())
+        else:
+            body+="\n"+" · ".join(f"{n+1} {k}" for n,k in enumerate(c['names']))
+        await self.post(events,'war_msg9',title,body,[(f"war{c['start']}_{self.scope(c,ts)}_{k}",v) for k,v in items],now)
+        if c.get("done") and not c.get("posted"):
+            await self.breaking(g,c,'Clan Wars')
+            self.put('war9',{**c,'posted':True})
+
+    async def breaking(self,g,c,label):
+        if not any(scores(c)): return
+        news=g.get_channel(L3_NEWS)
+        if not news or not public_access(self.bot,g,news): return
+        pts=scores(c)
+        winners=[j for j,n in enumerate(pts) if n==max(pts)]
+        names=[' + '.join(f'<@{p}>' for p in c['teams'][j]) for j in winners]
+        card=discord.Embed(title=f"🔴 عاجل • {label} | {c['game']}",colour=0xEB4264,
+            description="🏆 الصدارة بـ **"+str(max(pts))+" نقط**\n"+"\n".join(names))
+        card.set_footer(text="L3CHRAN NEWS • النتائج المؤكدة فقط")
+        await news.send(embed=card,allowed_mentions=NONE)
+
+    async def month_star(self,g,now):
+        end=now.replace(day=1,hour=0,minute=0,second=0,microsecond=0)
+        if self.get("star9")==end.timestamp() or now.hour<10: return
+        start=(end-timedelta(days=1)).replace(day=1)
+        news=g.get_channel(L3_NEWS)
+        if not news or not public_access(self.bot,g,news): return
+        rows=self.store.all("""SELECT player,SUM(won) w,COUNT(*) n FROM l9_matches WHERE stamp>=? AND stamp<?
+            GROUP BY player HAVING SUM(won)>0 ORDER BY w DESC,n,player""",(start.timestamp(),end.timestamp()))
+        leaders=[r for r in rows if g.get_member(r['player'])]
+        if leaders:
+            best=leaders[0]
+            names=" · ".join(f"<@{r['player']}>" for r in leaders if (r['w'],r['n'])==(best['w'],best['n']))
+            await news.send(f"👑 **Player of the Month • {start:%Y-%m}**\n{names[:1500]} • {best['w']} ربحات من {best['n']} ماتشات مؤكدة",allowed_mentions=NONE)
+        self.put("star9",end.timestamp())
+
+    def styles(self,uid):
+        return {ITEMS[r['item']][0]:r['item'] for r in self.store.all("SELECT item FROM l9_items WHERE person=? AND active=1",(uid,)) if r['item'] in ITEMS}
+
+    def buy(self,uid,item):
+        genre,price,_=ITEMS[item]
+        self.store.cosmetic_account(ID,uid)
+        with self.store.db as db:
+            owned=db.execute("SELECT active FROM l9_items WHERE person=? AND item=?",(uid,item)).fetchone()
+            if not owned:
+                if not db.execute("UPDATE cosmetic_wallet SET credits=credits-? WHERE guild=? AND user=? AND credits>=?",(price,ID,uid,price)).rowcount:
+                    return "الرصيد ناقص. شوف /wallet"
+            for name,(group,_,_) in ITEMS.items():
+                if group==genre:
+                    db.execute("UPDATE l9_items SET active=0 WHERE person=? AND item=?",(uid,name))
+            enabled=not (owned and owned[0])
+            db.execute("INSERT OR REPLACE INTO l9_items VALUES(?,?,?)",(uid,item,int(enabled)))
+        return (f"تشرا بـ {price} Coins و" if not owned else "")+("تفعّل " if enabled else "تحيّد ")+item
+
+    async def friend_action(self,i,key,reply):
+        uid=i.user.id
+        if key=='friends':
+            rows=self.store.all("SELECT * FROM l9_pairs WHERE a=? OR b=?",(uid,uid))
+            friends=[]; pending=[]
+            for r in rows:
+                other=r['a'] if uid==r['b'] else r['b']
+                if r['accepted']: friends.append(f'<@{other}>')
+                elif r['sender']!=uid: pending.append(f'<@{other}>')
+            v=discord.ui.View(timeout=150)
+            for n,(action,title) in enumerate([('add','صيفط طلب أو قبل طلب موجود'),('invite','دعي صديق يلعب معاك'),('remove','رفض طلب أو حذف الصداقة')]):
+                v.add_item(discord.ui.UserSelect(placeholder=title,custom_id='v8_friend_'+action,row=n))
+            return await i.response.send_message("🤝 صحابي • "+(" ".join(friends[:25]) or "—")+"\nطلبات • "+(" ".join(pending[:25]) or "—")+"\nباش تقبل طلب اختار نفس العضو فالخانة الأولى. الدعوات كتمشي فالخاص.",ephemeral=True,view=v,allowed_mentions=NONE)
+        other=int(i.data['values'][0])
+        member=i.guild.get_member(other)
+        if not member or member.bot or other==uid: return await reply("اختار عضو آخر.")
+        pair=tuple(sorted([uid,other]))
+        row=self.store.one("SELECT * FROM l9_pairs WHERE a=? AND b=?",pair)
+        now=time.time()
+        if key=='friend_remove':
+            self.store.run("DELETE FROM l9_pairs WHERE a=? AND b=?",pair)
+            return await reply("تمسح الطلب أو الصداقة.")
+        if key=='friend_add':
+            if row:
+                if row['accepted'] or row['sender']==uid: return await reply("مسجّل من قبل.")
+                self.store.run("UPDATE l9_pairs SET accepted=1 WHERE a=? AND b=?",pair)
+                return await reply("تقبلات الصداقة ✅")
+            if self.store.one("SELECT COUNT(*) n FROM l9_pairs WHERE sender=? AND at>?",(uid,now-86400))['n']>=5:
+                return await reply("الحد 5 طلبات فالنهار.")
+            self.store.run("INSERT INTO l9_pairs(a,b,sender,accepted,at) VALUES(?,?,?,0,?)",(*pair,uid,now))
+            return await reply("الطلب كيبان للعضو فـ صحابي لمدة 7 أيام.")
+        if not row or not row['accepted']: return await reply("خاص تقبلو الصداقة بجوج.")
+        game=self.store.one("SELECT game FROM l7_team WHERE person=? AND until>?",(uid,now))
+        if not game: return await reply("اختار لعبتك من لوحة السكواد أولا.")
+        if now-row['last_invite']<1800: return await reply("دعوة وحدة كل نص ساعة بين نفس الصديقين.")
+        self.store.run("UPDATE l9_pairs SET last_invite=? WHERE a=? AND b=?",(now,*pair))
+        try:
+            await member.send(f"🎮 L3CHRAN • {i.user.mention} كيدعيك لـ {GAMES[game['game']]} فـ {i.channel.mention}. تقدر تحيد الصداقة من Gaming Hub.",allowed_mentions=NONE)
+        except discord.HTTPException:
+            return await reply("تعذّر إرسال الدعوة فالخاص.")
+        await reply("تصيفطات الدعوة ✅")
+
+    async def diagnostics(self,g,now):
+        if now.minute%10: return
+        self.store.run("DELETE FROM l9_pairs WHERE accepted=0 AND at<?",(time.time()-604800,))
+        for key in ('team_panel','hub_msg8','cup_msg8','war_msg9'):
+            mid=self.get(key)
+            room=g.get_channel(EVENTS_ID if key in ('cup_msg8','war_msg9') else self.get('team',0))
+            if not mid or not room or not public_access(self.bot,g,room): continue
+            try: msg=await room.fetch_message(mid)
+            except discord.NotFound:
+                self.put(key,0)
+                continue
+            if msg.author.id==self.bot.user.id and not msg.components and key in ('team_panel','hub_msg8'):
+                if key=='hub_msg8':
+                    self.put(key+'_state',None)
+                else:
+                    from l3_community import squad_view
+                    v=squad_view()
+                    await msg.edit(view=v)
+                    v.stop()
+        if not self.bot.l3.tick.is_running():
+            self.bot.l3.tick.start()
+        self.put('diagnosed9',time.time())
+
+    async def announce9(self,g,now):
+        if self.get('published9') or not self.get('war_msg9') or not self.get('hub_msg8'): return
+        room=g.get_channel(1575858535391297566)
+        if not room or not public_access(self.bot,g,room): return
+        link=f"https://discord.com/channels/{ID}"
+        card=discord.Embed(title="⚔️ L3CHRAN V9 • واش الكلان ديالك واجد؟",colour=0xEB4264,
+            description=f"[Clan Wars]({link}/{EVENTS_ID}/{self.get('war_msg9')}) كل جمعة 20:00 بتوقيت باريس. كل واحد يسجّل راسو، جوج من كل كلان. بطولة السبت باقية.\n\n[Gaming Hub]({link}/{self.get('team')}/{self.get('hub_msg8')}) • شوف سجل الماتشات والرانك، زيد صحابك ودعيهم يلعبو، وزيّن بطاقتك بالخلفيات والألقاب بالـCoins.")
+        card.add_field(name="🏆 الطريق لـ Legend",value="Silver مع 3 ربحات، Gold مع 6، Diamond مع 12 وLegend مع 20. كنحسبو غير النتائج المؤكدة من دابا. لاعب الشهر بأكثر الربحات، فالتعادل الأقل ماتشات ومن بعد الصدارة مشتركة.",inline=False)
+        card.add_field(name="📰 فـ News",value="نتائج البطولات، مجلة السيمانة وجوائز خفيفة على النشاط. كل نهار تحدّي إضافي كيربّحك 10 Coins.",inline=False)
+        msg=await room.send(embed=card,allowed_mentions=NONE)
+        self.put("published9",msg.jump_url)
+        log.info("L3 V9 announcement %s",msg.jump_url)
 
     def cog_unload(self):
         self.loop.cancel()
@@ -165,7 +388,7 @@ class Arena(commands.Cog):
         async with self.images:
             try: data=await asyncio.wait_for(m.display_avatar.with_size(256).with_format('png').read(),5)
             except (discord.HTTPException,asyncio.TimeoutError): data=None
-            return await asyncio.to_thread(picture,data,m.name,stats)
+            return await asyncio.to_thread(picture,data,m.name,stats,self.styles(m.id) if profile else {},self.record(m.id)[2] if profile else None)
 
     async def answer(self,i,q):
         facts=[v for _,v in FAQ]
@@ -242,7 +465,9 @@ class Arena(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_remove(self,member):
-        if member.guild.id==ID: self.clan(member.id,'leave')
+        if member.guild.id==ID:
+            self.clan(member.id,'leave')
+            self.store.run('DELETE FROM l9_pairs WHERE a=? OR b=?',(member.id,member.id))
 
     @commands.Cog.listener()
     async def on_interaction(self,i):
@@ -254,14 +479,35 @@ class Arena(commands.Cog):
             await i.response.send_message(text,ephemeral=True,allowed_mentions=NONE)
         if self.get('frozen',{}) or not admitted(self.bot,i.user) or not public_access(self.bot,i.guild,i.channel):
             return await reply('الخدمة موقوفة أو خاصك تكمل التحقق.')
-        if i.channel_id==EVENTS_ID and re.fullmatch('enter|cancel|win[0-3]',key):
-            c=self.get('cup8')
-            if not c or i.message.id!=self.get('cup_msg8'): return await reply('هاد الدورة تسالات.')
-            result=play(c,i.user.id,key,time.time())
-            self.put('cup8',c)
+        match=re.fullmatch(r'(war|cup)([0-9]+)_([0-4])_(enter|cancel|win[0-3])',key)
+        if i.channel_id==EVENTS_ID and match:
+            war=match[1]=='war'
+            state='war9' if war else 'cup8'
+            c=self.get(state)
+            if not c or i.message.id!=self.get('war_msg9' if war else 'cup_msg8') or c['start']!=int(match[2]):
+                return await reply('هاد الدورة تسالات.')
+            if self.scope(c,time.time())!=int(match[3]): return await reply('تبدلات الجولة. تسنّى تحديث اللوحة.')
+            action=match[4]
+            if war and action in ('enter','cancel'):
+                result=self.enroll(c,i.user.id,action)
+            else:
+                result=play(c,i.user.id,action,time.time())
+            self.put(state,c)
+            self.archive(c,'Clan' if war else 'Cup')
             return await reply(result)
+        if i.channel_id==EVENTS_ID: return await reply("عاود افتح اللوحة المحدّثة.")
+        if i.channel_id==self.get('team') and key in ('friend_add','friend_invite','friend_remove'):
+            return await self.friend_action(i,key,reply)
+        if i.channel_id==self.get('team') and key.startswith('buy_') and key[4:] in ITEMS:
+            return await reply(self.buy(i.user.id,key[4:]))
         if i.channel_id!=self.get('team') or i.message.id!=self.get('hub_msg8'):
             return await reply('استعمل لوحة السكواد الحالية.')
+        if key=='friends': return await self.friend_action(i,key,reply)
+        if key=='history': return await reply(self.history(i.user.id))
+        if key=='style':
+            owned={r['item'] for r in self.store.all('SELECT item FROM l9_items WHERE person=?',(i.user.id,))}
+            buttons=[('buy_'+k,k+(' ✓' if k in owned else ' • '+str(v[1]))) for k,v in ITEMS.items()]
+            return await i.response.send_message("الخلفيات 80 والألقاب 50 Coins. ضغطة كتشري وكتفعّل، والمملوك ✓ كتبدلو أو تحيدو بلا مصاريف. شوف النتيجة فـ بطاقتي.",view=view(buttons),ephemeral=True)
         if key in ('join','help'): return await i.response.send_modal(Form(self,key))
         if key in ('clan','leave'): return await reply(self.clan(i.user.id,key))
         if key=='match':
@@ -306,7 +552,7 @@ class Arena(commands.Cog):
         if v: v.stop()
         self.put(key,msg.id)
         self.put(key+'_state',state)
-        log.info('L3 V8 %s %s',key,msg.jump_url)
+        log.info('L3 V9 %s %s',key,msg.jump_url)
 
     async def boards(self,g,now):
         squad=g.get_channel(self.get('team',0))
@@ -317,7 +563,8 @@ class Arena(commands.Cog):
               '**كلاني** كيصايب ليك كلان وكود خاص، أو كيوريك الأعضاء ديالك.\nرولات الألعاب اختيارية، ضغط مرة أخرى باش تحيد الرول.\nزر المساعد كيرد فالخاص، السؤال يقدر يتصيفط لـ OpenAI.')
         items=[('match','لقالي شريك'),('profile','بطاقتي'),('help','سول المساعد'),('clan','كلاني'),('join','دخل بكود'),('leave','خرج من الكلان')]
         items.extend(('role'+str(j),name) for j,name in enumerate(GAMES))
-        await self.post(squad,'hub_msg8','⚡ L3CHRAN • Gaming Hub',body,items,now)
+        items.extend([('history','🏆 الرانك والسجل'),('friends','🤝 صحابي'),('style','🎨 ستايل البطاقة')])
+        await self.post(squad,'hub_msg8','⚡ L3CHRAN • Gaming Hub V9',body,items,now)
         ts=now.timestamp()
         c=self.get('cup8')
         if not c or (c.get('posted') and ts>=c['start']+3*SLOT):
@@ -330,9 +577,10 @@ class Arena(commands.Cog):
         if 'teams' in c and all(ts>=m['at']+SLOT or 'winner' in m for m in c['matches']): c['done']=True
         self.put('cup8',c)
         title,body,items=display(c,ts)
-        await self.post(events,'cup_msg8',title,body,items,now)
+        self.archive(c,'Cup')
+        await self.post(events,'cup_msg8',title,body,[(f"cup{c['start']}_{self.scope(c,ts)}_{k}",v) for k,v in items],now)
         if c.get('done') and not c.get('posted'):
-            if any(scores(c)): await events.send(embed=discord.Embed(title=title,description=body,colour=0xFFBD53),allowed_mentions=NONE)
+            await self.breaking(g,c,'L3 Cup')
             self.put('cup8',{**c,'posted':True})
         if not self.get('release8'):
             ann=g.get_channel(1575858535391297566)
@@ -392,7 +640,7 @@ class Arena(commands.Cog):
         g=self.bot.get_guild(ID)
         if not g or g.unavailable or not self.bot.is_ready() or self.get('frozen',{}): return
         now=datetime.now(PARIS)
-        for fn in (self.boards,self.notices):
+        for fn in (self.boards,self.wars,self.notices,self.month_star,self.diagnostics,self.announce9):
             key='fault8:'+fn.__name__
             try:
                 await fn(g,now)

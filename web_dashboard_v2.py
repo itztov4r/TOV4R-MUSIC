@@ -121,10 +121,10 @@ class DashboardV2:
             COALESCE(SUM(CASE WHEN kind='chat' THEN total ELSE 0 END),0) chat,
             COALESCE(SUM(CASE WHEN kind='voice' THEN total ELSE 0 END),0) voice
             FROM l3_activity WHERE day=?""",(day,))
-        stats.update(bot.store.one("""SELECT COUNT(CASE WHEN paid=35 THEN 1 END) completed,
+        stats.update(bot.store.one("""SELECT COUNT(CASE WHEN paid>=35 THEN 1 END) completed,
             COALESCE(SUM(paid),0) coins FROM l3_missions WHERE day=?""",(day,)))
         stats["members"] = guild.member_count
-        return web.json_response(dict(stats=stats,day=day,csrf=principal["csrf"],
+        return web.json_response(dict(stats=stats,day=day,csrf=principal["csrf"],overview=community.overview9(guild,datetime.fromisoformat(day).date()),
             frozen=bool(community.get("frozen",{})),
             settings={k:community.get(k,True) for k in ("board_enabled","prompt_enabled")}))
 
@@ -132,10 +132,19 @@ class DashboardV2:
         return web.Response(content_type="text/html",text="""<!doctype html>
 <html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>L3CHRAN • Owner</title><link rel="stylesheet" href="/l3/style.css">
-<main><header dir="ltr"><strong>L3CHRAN</strong><small>OWNER / 05</small></header>
+<main><header dir="ltr"><strong>L3CHRAN</strong><small>OWNER / 09</small></header>
 <h1>نشاط اليوم</h1><p id="status" role="status">كنراجع الصلاحيات…</p>
 <a hidden href="/auth/login?to=l3" id="login">دخول المالك بـ Discord</a>
 <section hidden id="panel"><div id="metrics"></div>
+<h2>آخر 7 أيام</h2>
+<div class="weekly">
+<strong id="score"></strong><p id="split"></p>
+<p id="checks"></p><p id="diag"></p>
+<details><summary>كيفاش كيتحسب المؤشر؟</summary>
+<p>5 نقط لكل نهار فيه نشاط، وحتى 15 حسب نسبة الأعضاء النشيطين من الأعضاء بلا بوتات. كل فحص ناجح من الخمسة كيزيد 10. المؤشر تقريبي وما كيضمنش الأمان.</p></details>
+</div>
+<h3>نقط الشات والفوكال</h3><div id="chart"></div>
+<p>الأحمر للشات والبنفسجي للفوكال. العدد بين القوسين هو عدد الأعضاء النشيطين. النهار الحالي باقي ما سالاش.</p>
 <h2>النشر التلقائي</h2>
 <article><div><b>تحديات اليوم</b><p>فـ News مع 10 دالصباح. إلا وقفتي النشر، النقط كتبقى كتتحسب.</p></div><button id="board_enabled"></button></article>
 <article><div><b>تنشيط الشات</b><p>سؤال واحد فالنهار بين 12 و21 من بعد 3 سوايع ديال السكوت.</p></div><button id="prompt_enabled"></button></article>
@@ -153,6 +162,11 @@ article,#metrics div{background:#1b1924;border:1px solid #ffffff14;border-radius
 #metrics div:first-child{background:#542461}article,footer{margin-bottom:12px}
 a,button{background:#ff96aa;border:0;border-radius:24px;padding:10px 18px;font:inherit;color:#160f19;cursor:pointer;white-space:nowrap;text-decoration:none}
 button[aria-pressed=true]{background:#97eed3}button:disabled{opacity:.55}#logout{background:#312c3e;color:white}a:not([hidden]){display:inline-block;margin-top:24px}
+.weekly,#chart{background:#1b1924;border:1px solid #ffffff14;border-radius:16px;padding:18px}
+#score{font-size:28px;color:#99efd6}
+#chart div{display:grid;grid-template-columns:78px auto 42px;align-items:center;font-size:13px;gap:3px 8px;margin-bottom:12px;direction:ltr}
+#chart b{grid-row:span 2;font-weight:500}progress{width:100%;height:13px;accent-color:#ff6587}progress:last-of-type{accent-color:#b793ff}
+summary{cursor:pointer}h3{margin-bottom:10px}
 @media(max-width:540px){#metrics{grid-template-columns:repeat(2,1fr)}article,#metrics div{padding:13px}}""")
 
     async def l3_js(self, request):
@@ -175,6 +189,20 @@ async function refresh(change){
  el('metrics').replaceChildren(...Object.entries(names).map(([k,label])=>{
  let div=document.createElement('div'),num=document.createElement('strong');
  num.textContent=d.stats[k]??'—';div.append(label,num);return div;
+ }));
+ const o=d.overview;
+ el('score').textContent=o.total+' / 100';
+ el('split').textContent='النشاط '+o.activity+'/50 · مؤشرات الحماية '+o.security+'/50 · '+o.active+' أعضاء نشيطين';
+ el('checks').textContent=Object.entries(o.checks).map(([k,v])=>(v?'✅ ':'⚠️ ')+k).join(' · ');
+ el('diag').textContent=o.diagnosed?'آخر فحص للوحات '+new Date(o.diagnosed*1000).toLocaleString('fr-FR',{timeZone:'Europe/Paris'})+' (Paris)':'الفحص الأول مبرمج';
+ const max=Math.max(1,...o.series.flatMap(x=>[x.voice,x.chat]));
+ el('chart').replaceChildren(...o.series.map(x=>{
+  const row=document.createElement('div'),day=document.createElement('b');
+  day.textContent=x.day.slice(5)+' ('+x.people+')';row.append(day);
+  for(const k of ['chat','voice']){
+   const p=document.createElement('progress'),num=document.createElement('span');
+   p.max=max;p.value=x[k];p.setAttribute('aria-label',x.day+' '+k);num.textContent=x[k];row.append(p,num);
+  }return row;
  }));
  for(const [key,enabled] of Object.entries(d.settings)){
  let b=el(key);b.textContent=enabled?'خدام':'موقوف';b.setAttribute('aria-pressed',String(enabled));

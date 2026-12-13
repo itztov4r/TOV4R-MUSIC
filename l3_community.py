@@ -257,10 +257,49 @@ class L3Community(commands.Cog):
             self.record_day(db,person,day)
             self.pay_missions(db, day, person)
 
+    def overview9(self,guild,today):
+        start=today-timedelta(days=6)
+        rows=self.store.all("""SELECT day,COUNT(DISTINCT person) people,
+            SUM(CASE WHEN kind='chat' THEN total ELSE 0 END) chat,
+            SUM(CASE WHEN kind='voice' THEN total ELSE 0 END) voice
+            FROM l3_activity WHERE day BETWEEN ? AND ? GROUP BY day""",(start.isoformat(),today.isoformat()))
+        by_day={r['day']:r for r in rows}
+        series=[]
+        for i in range(7):
+            day=(start+timedelta(days=i)).isoformat()
+            series.append(by_day.get(day,dict(day=day,people=0,chat=0,voice=0)))
+        active=self.store.one("SELECT COUNT(DISTINCT person) n FROM l3_activity WHERE day BETWEEN ? AND ?",(start.isoformat(),today.isoformat()))['n']
+        humans=sum(not m.bot for m in guild.members)
+        activity=5*len(rows)+min(15,round(15*active/max(1,humans)))
+        backup=self.store.one("SELECT MAX(created) t FROM community_backups WHERE guild=? AND kind='automatic'",(L3_ID,))['t']
+        status=getattr(self.bot,'_guard_status',None)
+        cfg=self.store.config(L3_ID)
+        checks={'ربط البوتين':bool(status and status[0]),'سجل الإدارة':guild.me.guild_permissions.view_audit_log,
+                'الحماية':bool(cfg['security_enabled']),'احتواء التخريب':bool(cfg['anti_nuke_enforce']),
+                'نسخة تلقائية آخر 25 ساعة':bool(backup and time.time()-backup<=90000)}
+        security=10*sum(checks.values())
+        return dict(series=series,activity=activity,security=security,total=activity+security,checks=checks,
+                    active=active,humans=humans,diagnosed=self.get('diagnosed9'))
+
+    @staticmethod
+    def goal9(day):
+        # Additional goals only. Keep the two original daily challenges.
+        return ((7,0),(3,1),(0,3),(8,0),(2,2),(4,1),(6,2))[datetime.fromisoformat(day).weekday()]
+
+    def bonus9(self,day,counts):
+        a,b=self.goal9(day)
+        parts=[]
+        if a: parts.append(f"💬 {min(counts.get('chat',0),a)}/{a}")
+        if b: parts.append(f"🎙️ {min(counts.get('voice',0),b)}/{b}")
+        return " + ".join(parts)
+
     def pay_missions(self, db, day, person):
         counts = dict(db.execute("SELECT kind,total FROM l3_activity WHERE day=? AND person=?", (day,person)).fetchall())
         chat, voice = counts.get("chat",0)>=5, counts.get("voice",0)>=2
         due = 10*chat + 10*voice + 15*(chat and voice)
+        a,b=self.goal9(day)
+        if counts.get("chat",0)>=a and counts.get("voice",0)>=b:
+            due+=10
         if not due:
             return
         prev = db.execute("SELECT paid FROM l3_missions WHERE day=? AND person=?", (day,person)).fetchone()
@@ -285,8 +324,9 @@ class L3Community(commands.Cog):
         if not channel or not public_access(self.bot,guild,channel):
             return
         self.settle_today()
-        card = discord.Embed(title="🎯 تحديات اليوم • 35 Coins",colour=0x9B75FF,
+        card = discord.Embed(title="🎯 تحديات اليوم • 45 Coins",colour=0x9B75FF,
             description="💬 جمع 5 نقاط فالشات العام • **+10**\nكل 30 ثانية كتتحسب رسالة وحدة.\n\n🎙️ دخل لـ Earth أو AI Voice جوج مرات بفارق 10 دقايق على الأقل • **+10**\n\n🏆 كمّل بجوج • **+15** زيادة\nالمكافآت كتوصل بوحدها. شوف الرصيد فـ /wallet")
+        card.add_field(name="⭐ تحدّي متبدّل • +10 Coins",value=self.bonus9(day,{}),inline=False)
         card.add_field(name="🔥 الستريك والموسم",value="كل 7 أيام متتابعة ديال النشاط • +30 Coins\nالموسم الشهري • حتى 5 نقط شات و4 فوكال فالنهار. جوائز الثلاثة اللولين 150، 100 و50 Coins. فالتعادل الأولوية لأيام النشاط ثم الحساب الأقدم.",inline=False)
         card.set_footer(text=f"L3CHRAN • {day} • كتعاود من الصفر فنص الليل بتوقيت باريس")
         view = discord.ui.View(timeout=None)
@@ -427,6 +467,9 @@ class L3Community(commands.Cog):
             report.append("النشاط كلو فالفوكال. جرّب مسابقة لأحسن كليب فالشات.")
         elif not points:
             report.append("ما تسجلاتش نقط. تأكد من أسماء القنوات العامة والوصول ليها.")
+        score=self.overview9(guild,now.date())
+        report.append(f"📊 آخر 7 أيام • {score['total']}/100 • النشاط {score['activity']}/50 • مؤشرات الحماية {score['security']}/50")
+        report.append("التفاصيل • https://tov4r-bot-production.up.railway.app/l3")
         if await self.owner_note(guild,"\n".join(report)):
             self.put("health_week",week)
 
@@ -451,7 +494,7 @@ class L3Community(commands.Cog):
             old = totals(prior,start) if compare else None
             title = "الميكرو خدا العطلة والشات شدّ الخدمة 😂" if current["chat"] and not current["voice"] else "العشران فالأرقام 🎙️"
             card = discord.Embed(title=title,colour=0xEF4262)
-            card.set_author(name="L3CHRAN NEWS • "+start+" / "+(monday-timedelta(days=1)).isoformat())
+            card.set_author(name="L3CHRAN MAGAZINE • "+start+" / "+(monday-timedelta(days=1)).isoformat())
             for key,label in (("members","نشيطين"),("chat","نقط الشات"),("voice","نقط الفوكال")):
                 delta = f" ({current[key]-old[key]:+d})" if old else ""
                 card.add_field(name=label,value=str(current[key])+delta)
@@ -462,6 +505,15 @@ class L3Community(commands.Cog):
             if leaders:
                 best,score = leaders[0]
                 card.add_field(name="🌟 عضو الأسبوع",value=f"@{discord.utils.escape_markdown(best.name)} • {score} نقطة منافسة",inline=False)
+            awards=[]
+            for kind,label in (("chat","⌨️ الكلافيي اللي ما كينعسش"),("voice","🎙️ راديو العشران")):
+                for r in self.store.all("SELECT person,SUM(total) n FROM l3_activity WHERE day>=? AND day<? AND kind=? GROUP BY person ORDER BY n DESC,person LIMIT 10",(start,week,kind)):
+                    m=guild.get_member(r['person'])
+                    if m and not m.bot:
+                        awards.append(f"{label} • {m.mention} ({r['n']})")
+                        break
+            if awards:
+                card.add_field(name="😂 جوائز السيمانة",value="\n".join(awards),inline=False)
             card.set_footer(text="الفرق مقارنة بالسيمانة اللي فاتت" if old else "المقارنة منين يتجمعو جوج سيمانات كاملين")
             await send_news(news,card,start,current["chat"],current["voice"])
         self.put("v6_week",week)
@@ -877,7 +929,7 @@ class L3Community(commands.Cog):
                 FROM l3_activity WHERE day>=? AND day<=? AND person=?""",(max(args[0][:7]+"-01",self.get("season_launch","")),*args))
             reward = self.store.one("SELECT paid FROM l3_missions WHERE day=? AND person=?",args)
             await interaction.response.send_message(
-                f"🎯 تقدّمك اليوم\n💬 الشات {min(5,counts.get('chat',0))}/5\n🎙️ الفوكال {min(2,counts.get('voice',0))}/2\n🪙 ربحتي {reward['paid'] if reward else 0}/35 Coins من التحديات\n🔥 الستريك حتى اليوم • {streak['n'] if streak else 0}\n🏆 نقط الموسم • {score['n']}",ephemeral=True)
+                f"🎯 تقدّمك اليوم\n💬 الشات {min(5,counts.get('chat',0))}/5\n🎙️ الفوكال {min(2,counts.get('voice',0))}/2\n🪙 ربحتي {reward['paid'] if reward else 0}/45 Coins من التحديات\n⭐ بونيس اليوم +10 • {self.bonus9(args[0],counts)}\n🔥 الستريك حتى اليوم • {streak['n'] if streak else 0}\n🏆 نقط الموسم • {score['n']}",ephemeral=True)
             return
         if interaction.guild_id != L3_ID or interaction.channel_id != EVENTS_ID:
             return
@@ -1140,7 +1192,7 @@ class L3Community(commands.Cog):
                 await self.announce_v4(guild)
                 now = datetime.now(PARIS)
                 try:
-                    await self.weekly_event(guild,now)
+                    if not self.get("frozen",{}): await self.weekly_event(guild,now)
                 except Exception:
                     log.exception("L3 event update failed")
                 if not self.get("frozen",{}):
@@ -1149,7 +1201,8 @@ class L3Community(commands.Cog):
                             await action(guild,now)
                         except Exception:
                             log.exception("L3 %s failed",action.__name__)
-                await self.digest(guild,now)
+                if not self.get("frozen",{}):
+                    await self.digest(guild,now)
         except Exception:
             log.exception("L3 community update failed")
 
