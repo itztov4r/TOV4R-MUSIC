@@ -63,6 +63,11 @@ class DashboardV2:
         self._timeout = aiohttp.ClientTimeout(total=12)
 
     def register(self, app):
+        app.router.add_get("/l3", self.l3_page)
+        app.router.add_get("/l3/app.js", self.l3_js)
+        app.router.add_get("/l3/style.css", self.l3_css)
+        app.router.add_get("/api/v2/l3", self.l3_owner)
+        app.router.add_put("/api/v2/l3", self.l3_owner)
         app.router.add_get("/wizard", self.page)
         app.router.add_get("/wizard/assets/{name}", self.asset)
         app.router.add_get("/auth/login", self.login)
@@ -92,6 +97,99 @@ class DashboardV2:
     def _secure_cookies(self):
         return self.base_url.startswith("https://")
 
+    async def l3_owner(self, request):
+        from l3_community import L3_ID, PARIS
+        from datetime import datetime
+        principal = self._principal(request)
+        bot = self.bot
+        guild = bot.get_guild(L3_ID)
+        if not bot.is_ready() or not guild or guild.unavailable:
+            raise web.HTTPServiceUnavailable()
+        if not principal["sid"] or principal["actor"] != str(guild.owner_id):
+            raise web.HTTPForbidden()
+        community = bot.l3
+        if request.method == "PUT":
+            self._csrf_check(request, principal)
+            data = await self._json(request)
+            if set(data) != {"key","enabled"} or data["key"] not in ("board_enabled","prompt_enabled") or type(data["enabled"]) is not bool:
+                raise web.HTTPBadRequest()
+            if principal["actor"] != str(guild.owner_id):
+                raise web.HTTPForbidden()
+            community.put(data["key"],data["enabled"])
+        day = datetime.now(PARIS).date().isoformat()
+        stats = bot.store.one("""SELECT COUNT(DISTINCT person) active,
+            COALESCE(SUM(CASE WHEN kind='chat' THEN total ELSE 0 END),0) chat,
+            COALESCE(SUM(CASE WHEN kind='voice' THEN total ELSE 0 END),0) voice
+            FROM l3_activity WHERE day=?""",(day,))
+        stats.update(bot.store.one("""SELECT COUNT(CASE WHEN paid=35 THEN 1 END) completed,
+            COALESCE(SUM(paid),0) coins FROM l3_missions WHERE day=?""",(day,)))
+        stats["members"] = guild.member_count
+        return web.json_response(dict(stats=stats,day=day,csrf=principal["csrf"],
+            frozen=bool(community.get("frozen",{})),
+            settings={k:community.get(k,True) for k in ("board_enabled","prompt_enabled")}))
+
+    async def l3_page(self, request):
+        return web.Response(content_type="text/html",text="""<!doctype html>
+<html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>L3CHRAN • Owner</title><link rel="stylesheet" href="/l3/style.css">
+<main><header dir="ltr"><strong>L3CHRAN</strong><small>OWNER / 05</small></header>
+<h1>نشاط اليوم</h1><p id="status" role="status">كنراجع الصلاحيات…</p>
+<a hidden href="/auth/login?to=l3" id="login">دخول المالك بـ Discord</a>
+<section hidden id="panel"><div id="metrics"></div>
+<h2>النشر التلقائي</h2>
+<article><div><b>تحديات اليوم</b><p>فـ News مع 10 دالصباح. إلا وقفتي النشر، النقط كتبقى كتتحسب.</p></div><button id="board_enabled"></button></article>
+<article><div><b>تنشيط الشات</b><p>سؤال واحد فالنهار بين 12 و21 من بعد 3 سوايع ديال السكوت.</p></div><button id="prompt_enabled"></button></article>
+<footer>توقيت باريس · النقط كتحترم مهلة المشاركة</footer>
+<button id="logout">خروج</button></section></main><script src="/l3/app.js"></script></html>""")
+
+    async def l3_css(self, request):
+        return web.Response(content_type="text/css",text="""
+*{box-sizing:border-box}body{margin:0;color:#faf9ff;background:radial-gradient(ellipse at 80% 0,#301933,transparent 58%),#0c0b11;min-height:100vh;font:16px/1.6 system-ui}
+main{width:min(92%,780px);margin:auto;padding:36px 0}header,article{display:flex;justify-content:space-between;align-items:center;gap:14px}
+header{letter-spacing:3px;border-bottom:1px solid #ffffff24;padding-bottom:20px}small{color:#ff8295}h1{margin:32px 0 0}p,footer{margin:4px 0;color:#c3bdce;font-size:14px}
+#metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:22px 0 32px}
+article,#metrics div{background:#1b1924;border:1px solid #ffffff14;border-radius:16px;padding:18px}
+#metrics div{color:#c3bdce;font-size:14px}strong{color:white}#metrics strong{display:block;font-size:30px}
+#metrics div:first-child{background:#542461}article,footer{margin-bottom:12px}
+a,button{background:#ff96aa;border:0;border-radius:24px;padding:10px 18px;font:inherit;color:#160f19;cursor:pointer;white-space:nowrap;text-decoration:none}
+button[aria-pressed=true]{background:#97eed3}button:disabled{opacity:.55}#logout{background:#312c3e;color:white}a:not([hidden]){display:inline-block;margin-top:24px}
+@media(max-width:540px){#metrics{grid-template-columns:repeat(2,1fr)}article,#metrics div{padding:13px}}""")
+
+    async def l3_js(self, request):
+        return web.Response(content_type="application/javascript",text="""
+const el=id=>document.getElementById(id);
+let csrf='',busy=false;
+const names={active:'أعضاء نشيطين',members:'أعضاء السيرفر',completed:'كمّلو التحديين',chat:'نقط الشات',voice:'نقط الفوكال',coins:'Coins من التحديات'};
+async function refresh(change){
+ if(busy)return;
+ busy=true;
+ document.querySelectorAll('button').forEach(b=>b.disabled=true);
+ try{
+ const r=await fetch('/api/v2/l3',change?{method:'PUT',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},body:JSON.stringify(change)}:{});
+ if(!r.ok)throw Error(r.status);
+ const d=await r.json();
+ csrf=d.csrf;
+ el('status').textContent=d.day+' · '+(d.frozen?'النشر موقوف بسبب Lockdown':'متصل')+(change?' · تحفّظ التغيير':'');
+ el('login').hidden=true;
+ el('panel').hidden=false;
+ el('metrics').replaceChildren(...Object.entries(names).map(([k,label])=>{
+ let div=document.createElement('div'),num=document.createElement('strong');
+ num.textContent=d.stats[k]??'—';div.append(label,num);return div;
+ }));
+ for(const [key,enabled] of Object.entries(d.settings)){
+ let b=el(key);b.textContent=enabled?'خدام':'موقوف';b.setAttribute('aria-pressed',String(enabled));
+ b.onclick=()=>refresh({key,enabled:!enabled});
+ }
+ }catch(e){
+ el('panel').hidden=true;
+ el('login').hidden=!['401','403'].includes(e.message);
+ el('status').textContent=e.message==='401'?'دخل بحساب مول السيرفر':e.message==='403'?'هاد الحساب ما عندوش الصلاحية.':'تعذّر الاتصال، عاود حمّل الصفحة.';
+ }finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false)}
+}
+el('logout').onclick=async()=>{await fetch('/auth/logout',{method:'POST',headers:{'X-CSRF-Token':csrf,'Content-Type':'application/json'},body:'{}'});location.reload()};
+refresh();setInterval(()=>{if(!document.hidden&&!el('panel').hidden)refresh()},60000);
+""")
+
     async def page(self, request):
         return web.FileResponse(Path(__file__).parent / "web" / "wizard.html")
 
@@ -117,7 +215,7 @@ class DashboardV2:
             )
         self._prune()
         nonce = self._new_id()
-        self.pending[nonce] = {"at": time.time()}
+        self.pending[nonce] = {"at": time.time(), "l3": request.query.get("to")=="l3"}
         redirect = self.base_url + "/auth/callback"
         url = "https://discord.com/oauth2/authorize?" + urlencode({
             "client_id": str(self.bot.application_id),
@@ -183,7 +281,7 @@ class DashboardV2:
             "expires": min(time.time() + SESSION_SECONDS,
                            time.time() + int(token.get("expires_in", SESSION_SECONDS))),
         }
-        response = web.HTTPFound("/wizard")
+        response = web.HTTPFound("/l3" if info.get("l3") else "/wizard")
         response.set_cookie(
             "tov4r_session", sid, max_age=SESSION_SECONDS,
             httponly=True, secure=self._secure_cookies,
