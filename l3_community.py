@@ -27,6 +27,59 @@ GAMES = ("Among Us", "CS2", "Minecraft", "Rocket League", "VALORANT")
 EVENTS_ID = 1581480751675867166
 
 
+def quiz_data(day):
+    games = [
+        ("فاش من لعبة كاين Creeper؟",("Among Us","Minecraft","CS2"),1),
+        ("شنو سميت الكرة بالمواطر؟",("Rocket League","VALORANT","Minecraft"),0),
+        ("فاش من لعبة كاين Impostor و Crewmates؟",("CS2","Rocket League","Among Us"),2),
+        ("فاش من لعبة كاينة الخريطة Mirage؟",("Minecraft","CS2","Among Us"),1),
+        ("فاش من لعبة كاينة Jett؟",("VALORANT","Rocket League","Among Us"),0),
+        ("شنو كتقصد GG فآخر الماتش؟",("Go Goal","Game Group","Good Game"),2),
+        ("شحال من لاعب ففريق واحد فـ Rocket League Standard؟",("3","4","5"),0),
+        ("شنو كتعني AFK؟",("All For Kings","Away From Keyboard","A Fast Kick"),1)]
+    return games[(datetime.fromisoformat(day).toordinal()//7)%len(games)]
+
+
+def news_png(stamp,chat,voice):
+    import io
+    from PIL import Image,ImageDraw,ImageFont
+    im = Image.new("RGB",(900,312),"#10111e")
+    d = ImageDraw.Draw(im)
+    for x in range(900):
+        d.line((x,0,x,311),fill=(18+x//22,16,32+x//18))
+    for k in range(8):
+        d.arc((610+k*13,-160+k*13,1140-k*13,370-k*13),95,265,fill=(110+14*k,40,89+12*k),width=4)
+    def label(x,y,t,size,color="#ffffff"):
+        d.text((x,y),t,font=ImageFont.load_default(size=size),fill=color)
+    d.rounded_rectangle((38,27,51,54),5,fill="#ff496d")
+    label(64,27,"L3CHRAN    /    NEWS",24)
+    label(455,29,stamp,23)
+    for y,key,n,color in ((96,"CHAT",chat,"#ff5679"),(188,"VOICE",voice,"#b497ff")):
+        label(40,y,key,24,color)
+        label(192,y-10,str(n),38)
+        d.rounded_rectangle((40,y+46,568,y+60),7,fill="#463450")
+        width = round(528*n/max(chat,voice,1))
+        if width:
+            d.rounded_rectangle((40,y+46,40+width,y+60),min(7,width//2),fill=color)
+    label(40,275,"PUBLIC ACTIVITY    /    POINTS",16,"#c7bfdd")
+    out = io.BytesIO()
+    im.save(out,format="PNG")
+    out.seek(0)
+    return out
+
+
+async def send_news(channel,card,stamp,chat,voice):
+    opts = {"allowed_mentions":discord.AllowedMentions.none()}
+    if channel.permissions_for(channel.guild.me).attach_files:
+        try:
+            pic = await asyncio.to_thread(news_png,stamp,chat,voice)
+            opts["file"] = discord.File(pic,filename="news.png")
+            card.set_image(url="attachment://news.png")
+        except Exception:
+            log.exception("L3 news image unavailable")
+    await channel.send(embed=card,**opts)
+
+
 def event_window(now):
     day = now.date() + timedelta(days=(6 - now.weekday()) % 7)
     start = datetime(day.year, day.month, day.day, 20, tzinfo=PARIS)
@@ -108,6 +161,15 @@ class L3Community(commands.Cog):
             person INTEGER PRIMARY KEY, day TEXT, earned INTEGER, chat INTEGER, voice INTEGER, days INTEGER)""")
         self.store.run("""CREATE TABLE IF NOT EXISTS l3_missions(
             day TEXT, person INTEGER, paid INTEGER, PRIMARY KEY(day,person))""")
+        self.down_since = None
+        self.store.run("CREATE TABLE IF NOT EXISTS l3_streak(person INTEGER PRIMARY KEY,day TEXT,n INTEGER)")
+        self.store.run("CREATE TABLE IF NOT EXISTS l3_quiz(day TEXT,person INTEGER,PRIMARY KEY(day,person))")
+        if not self.get("v6_start"):
+            today = datetime.now(PARIS).date()
+            self.put("season_launch",today.isoformat())
+            self.put("v6_start",(today+timedelta(days=1)).isoformat())
+            self.put("v6_week",(today-timedelta(days=today.weekday())).isoformat())
+            self.put("season",today.replace(day=1).isoformat())
         self.settle_today()
         self.tick.start()
 
@@ -156,6 +218,7 @@ class L3Community(commands.Cog):
             db.execute("UPDATE cosmetic_wallet SET credits=credits+? WHERE guild=? AND user=?",
                        (gain + bonus + (10 if fresh else 0), L3_ID,person))
 
+            self.record_day(db,person,day)
             self.pay_missions(db, day, person)
 
     def pay_missions(self, db, day, person):
@@ -174,6 +237,7 @@ class L3Community(commands.Cog):
         day = datetime.now(PARIS).date().isoformat()
         with self.store.db as db:
             for row in db.execute("SELECT DISTINCT person FROM l3_activity WHERE day=?",(day,)).fetchall():
+                self.record_day(db,row[0],day)
                 self.pay_missions(db, day, row[0])
             db.execute("DELETE FROM l3_missions WHERE day<?",(day,))
 
@@ -187,6 +251,7 @@ class L3Community(commands.Cog):
         self.settle_today()
         card = discord.Embed(title="🎯 تحديات اليوم • 35 Coins",colour=0x9B75FF,
             description="💬 جمع 5 نقاط فالشات العام • **+10**\nكل 30 ثانية كتتحسب رسالة وحدة.\n\n🎙️ دخل لـ Earth أو AI Voice جوج مرات بفارق 10 دقايق على الأقل • **+10**\n\n🏆 كمّل بجوج • **+15** زيادة\nالمكافآت كتوصل بوحدها. شوف الرصيد فـ /wallet")
+        card.add_field(name="🔥 الستريك والموسم",value="كل 7 أيام متتابعة ديال النشاط • +30 Coins\nالموسم الشهري • حتى 5 نقط شات و4 فوكال فالنهار. جوائز الثلاثة اللولين 150، 100 و50 Coins. فالتعادل الأولوية لأيام النشاط ثم الحساب الأقدم.",inline=False)
         card.set_footer(text=f"L3CHRAN • {day} • كتعاود من الصفر فنص الليل بتوقيت باريس")
         view = discord.ui.View(timeout=None)
         view.add_item(discord.ui.Button(label="شوف تقدّمي اليوم",custom_id="l3_my_day",style=discord.ButtonStyle.primary))
@@ -217,6 +282,190 @@ class L3Community(commands.Cog):
             await room.send(questions[index%len(questions)],allowed_mentions=discord.AllowedMentions.none())
             self.put("prompt_day",day)
             self.put("prompt_index",index+1)
+
+    def record_day(self, db, person, day):
+        row = db.execute("SELECT day,n FROM l3_streak WHERE person=?", (person,)).fetchone()
+        if row and row[0]>=day:
+            return
+        prev = (datetime.fromisoformat(day)-timedelta(days=1)).date().isoformat()
+        n = row[1]+1 if row and row[0]==prev else 1
+        db.execute("INSERT OR REPLACE INTO l3_streak VALUES(?,?,?)",(person,day,n))
+        if n%7==0:
+            db.execute("UPDATE cosmetic_wallet SET credits=credits+30 WHERE guild=? AND user=?",(L3_ID,person))
+
+    def standings(self, guild, start, end):
+        rows = self.store.all("""SELECT person,SUM(CASE WHEN kind='chat' THEN MIN(total,5)
+            ELSE 2*MIN(total,2) END) score, COUNT(DISTINCT day) days FROM l3_activity
+            WHERE day>=? AND day<? GROUP BY person ORDER BY score DESC,days DESC,person""",(start,end))
+        return [(m,r["score"]) for r in rows if (m:=guild.get_member(r["person"])) and not m.bot]
+
+    async def season(self,guild,now):
+        month = now.date().replace(day=1)
+        key = month.isoformat()
+        previous = self.get("season")
+        if not previous:
+            self.put("season",key)
+            return
+        if key<=previous or now.hour<10:
+            return
+        hall = guild.get_channel(self.get("hall",0))
+        if not hall or not public_access(self.bot,guild,hall):
+            return
+        start = (month-timedelta(days=1)).replace(day=1).isoformat()
+        first = max(start,self.get("season_launch",start))
+        winners = self.get("podium:"+start)
+        if winners is None:
+            winners = [[m.id,score,prize] for (m,score),prize in zip(self.standings(guild,first,key),(150,100,50))]
+            with self.store.db as db:
+                for person,score,prize in winners:
+                    db.execute("INSERT OR IGNORE INTO cosmetic_wallet(guild,user,credits) VALUES(?,?,?)",(L3_ID,person,STARTER_CREDITS))
+                    db.execute("UPDATE cosmetic_wallet SET credits=credits+? WHERE guild=? AND user=?",(prize,L3_ID,person))
+                db.execute("INSERT INTO l3_state VALUES(?,?)",("podium:"+start,json.dumps(winners)))
+        if winners:
+            card = discord.Embed(title=f"🏆 أبطال الموسم • {start[:7]}",colour=0xFFBE47)
+            for i,(person,score,prize) in enumerate(winners):
+                member = guild.get_member(person)
+                name = discord.utils.escape_markdown(member.name) if member else "عضو سابق"
+                card.add_field(name=("🥇","🥈","🥉")[i]+" "+name,value=f"{score} نقطة • +{prize} Coins",inline=False)
+            await hall.send(embed=card,allowed_mentions=discord.AllowedMentions.none())
+        self.put("season",key)
+
+    async def owner_note(self,guild,body):
+        try:
+            owner = guild.owner or await self.bot.fetch_user(guild.owner_id)
+            await owner.send(body,allowed_mentions=discord.AllowedMentions.none())
+            return True
+        except discord.HTTPException:
+            log.warning("L3 owner DM unavailable")
+            return False
+
+    async def health(self,guild,now):
+        status = getattr(self.bot,"_guard_status",None)
+        if status:
+            if status[0]:
+                self.down_since = None
+                if self.get("guard_warned") and now.minute%5==0 and await self.owner_note(guild,"✅ L3CHRAN • رجع الاتصال مع بوت المراقبة."):
+                    self.put("guard_warned",False)
+            elif self.down_since is None:
+                self.down_since = time.monotonic()
+            elif time.monotonic()-self.down_since>=240 and not self.get("guard_warned") and now.minute%5==0:
+                if await self.owner_note(guild,"⚠️ L3CHRAN • تقطع الاتصال مع بوت المراقبة لأكثر من 4 دقايق. راجع الخدمة والربط فـ Railway."):
+                    self.put("guard_warned",True)
+        monday = now.date()-timedelta(days=now.weekday())
+        week = monday.isoformat()
+        if self.get("health_week")==week or now.hour<10 or now.minute!=0:
+            return
+        end = datetime.fromisoformat(week).replace(tzinfo=PARIS)
+        start = end-timedelta(days=7)
+        alerts = self.store.one("SELECT COUNT(*) n FROM events WHERE guild=? AND kind LIKE 'Security %' AND at>=? AND at<?",
+                                (L3_ID,start.timestamp(),end.timestamp()))["n"]
+        backup = self.store.one("SELECT MAX(created) t FROM community_backups WHERE guild=? AND kind='automatic'",(L3_ID,))["t"]
+        quiet = []
+        for c in guild.text_channels:
+            if c.name not in CHAT_NAMES or not public_access(self.bot,guild,c) or c.created_at>now-timedelta(days=7):
+                continue
+            try:
+                recent = [m async for m in c.history(limit=1,after=now-timedelta(days=7))]
+                if not recent:
+                    quiet.append(c.mention)
+            except discord.HTTPException:
+                continue
+        p = guild.me.guild_permissions
+        checks = [("سجل الإدارة",p.view_audit_log),("تسيير الرولات",p.manage_roles),
+                  ("المراقبة",self.store.config(L3_ID)["security_enabled"]),("الربط",bool(status and status[0]))]
+        report = [f"🛡️ **L3CHRAN • تقرير المالك** {start.date()} — {(end-timedelta(days=1)).date()}",
+                  f"التنبيهات الأمنية فالسجل المتاح • {alerts}",
+                  "آخر نسخة تلقائية • "+(f"<t:{int(backup)}:R>" if backup else "ما لقيناش نسخة"),
+                  " · ".join(("✅ " if ok else "⚠️ ")+label for label,ok in checks)]
+        if not backup or time.time()-backup>90000:
+            report.append("⚠️ راجع النسخ التلقائي واستعمل /backup_list.")
+        if quiet:
+            report.append("قنوات عامة بلا رسائل آخر 7 أيام • "+" ".join(quiet[:6]))
+            report.append("اقتراح • جرّب تحدي أو تصويت فـ "+quiet[0]+" قبل ما تفكر تجمعها مع قناة أخرى.")
+        else:
+            report.append("ما لقيتش قناة ساكتة فالقنوات العامة اللي قدرت نراجع.")
+        points = {r["kind"]:r["n"] for r in self.store.all("SELECT kind,SUM(total) n FROM l3_activity WHERE day>=? AND day<? GROUP BY kind",(start.date().isoformat(),week))}
+        if points.get("chat",0) and not points.get("voice",0):
+            report.append("كاين شات وبلا نقط فالفوكال. جرّب سهرة قصيرة فـ Earth.")
+        elif points.get("voice",0) and not points.get("chat",0):
+            report.append("النشاط كلو فالفوكال. جرّب مسابقة لأحسن كليب فالشات.")
+        elif not points:
+            report.append("ما تسجلاتش نقط. تأكد من أسماء القنوات العامة والوصول ليها.")
+        if await self.owner_note(guild,"\n".join(report)):
+            self.put("health_week",week)
+
+    async def roundup(self,guild,now):
+        monday = now.date()-timedelta(days=now.weekday())
+        week = monday.isoformat()
+        if self.get("v6_week")==week or now.hour<10:
+            return
+        news = guild.get_channel(L3_NEWS)
+        if not news or not public_access(self.bot,guild,news):
+            return
+        start = (monday-timedelta(days=7)).isoformat()
+        prior = (monday-timedelta(days=14)).isoformat()
+        def totals(a,b):
+            return self.store.one("""SELECT COUNT(DISTINCT person) members,
+                COALESCE(SUM(CASE WHEN kind='chat' THEN total ELSE 0 END),0) chat,
+                COALESCE(SUM(CASE WHEN kind='voice' THEN total ELSE 0 END),0) voice
+                FROM l3_activity WHERE day>=? AND day<?""",(a,b))
+        current = totals(start,week)
+        if current["members"]:
+            compare = self.get("v6_start") <= prior
+            old = totals(prior,start) if compare else None
+            title = "الميكرو خدا العطلة والشات شدّ الخدمة 😂" if current["chat"] and not current["voice"] else "العشران فالأرقام 🎙️"
+            card = discord.Embed(title=title,colour=0xEF4262)
+            card.set_author(name="L3CHRAN NEWS • "+start+" / "+(monday-timedelta(days=1)).isoformat())
+            for key,label in (("members","نشيطين"),("chat","نقط الشات"),("voice","نقط الفوكال")):
+                delta = f" ({current[key]-old[key]:+d})" if old else ""
+                card.add_field(name=label,value=str(current[key])+delta)
+            result = self.get("last_game",{})
+            if start <= result.get("day","") < week:
+                card.add_field(name="🎮 لعبة الأحد",value=f"{result['game']} • {result['votes']} صوت فالاقتراع",inline=False)
+            leaders = self.standings(guild,start,week)
+            if leaders:
+                best,score = leaders[0]
+                card.add_field(name="🌟 عضو الأسبوع",value=f"@{discord.utils.escape_markdown(best.name)} • {score} نقطة منافسة",inline=False)
+            card.set_footer(text="الفرق مقارنة بالسيمانة اللي فاتت" if old else "المقارنة منين يتجمعو جوج سيمانات كاملين")
+            await send_news(news,card,start,current["chat"],current["voice"])
+        self.put("v6_week",week)
+
+    async def quiz(self,guild,now):
+        if now.weekday()!=2 or now.hour!=20:
+            return
+        day = now.date().isoformat()
+        if self.get("quiz_day")==day:
+            return
+        room = guild.get_channel(EVENTS_ID)
+        if not room or not public_access(self.bot,guild,room):
+            return
+        question, choices, answer = quiz_data(day)
+        card = discord.Embed(title="⚡ تحدّي الأربعاء • +10 Coins",description=question,colour=0x9B75FF)
+        card.set_footer(text="محاولة وحدة لكل عضو • كيسالي مع 21:00 بتوقيت باريس")
+        view = discord.ui.View(timeout=None)
+        for i,label in enumerate(choices):
+            view.add_item(discord.ui.Button(label=label,custom_id=f"l3_quiz_{day}_{i}",style=discord.ButtonStyle.primary))
+        msg = await room.send(embed=card,view=view,allowed_mentions=discord.AllowedMentions.none())
+        view.stop()
+        self.put("quiz_msg",msg.id)
+        self.put("quiz_day",day)
+        self.store.run("DELETE FROM l3_quiz WHERE day<?",(day,))
+
+    async def answer_quiz(self,i,custom):
+        now = datetime.now(PARIS)
+        day = now.date().isoformat()
+        if (now.hour!=20 or now.weekday()!=2 or not i.message or i.message.id!=self.get("quiz_msg")
+                or not re.fullmatch(f"l3_quiz_{day}_[012]",custom) or self.get("frozen",{})):
+            return await i.response.send_message("هاد التحدي مسدود.",ephemeral=True)
+        _,choices,answer = quiz_data(day)
+        correct = int(custom[-1])==answer
+        with self.store.db as db:
+            first = db.execute("INSERT OR IGNORE INTO l3_quiz VALUES(?,?)",(day,i.user.id)).rowcount
+            if first and correct:
+                db.execute("INSERT OR IGNORE INTO cosmetic_wallet(guild,user,credits) VALUES(?,?,?)",(L3_ID,i.user.id,STARTER_CREDITS))
+                db.execute("UPDATE cosmetic_wallet SET credits=credits+10 WHERE guild=? AND user=?",(L3_ID,i.user.id))
+        reply = "جاوبتي من قبل." if not first else ("✅ جواب صحيح • +10 Coins" if correct else "الجواب الصحيح هو "+choices[answer])
+        await i.response.send_message(reply,ephemeral=True)
 
     def achievements(self, person):
         totals = self.store.one("SELECT * FROM l3_rewards WHERE person=?", (person,)) or {}
@@ -289,13 +538,19 @@ class L3Community(commands.Cog):
                 and (interaction.data or {}).get("custom_id")=="l3_my_day"):
             args = (datetime.now(PARIS).date().isoformat(),interaction.user.id)
             counts = {r["kind"]:r["total"] for r in self.store.all("SELECT kind,total FROM l3_activity WHERE day=? AND person=?",args)}
+            streak = self.store.one("SELECT n FROM l3_streak WHERE day=? AND person=?",args)
+            score = self.store.one("""SELECT COALESCE(SUM(CASE WHEN kind='chat' THEN MIN(total,5) ELSE 2*MIN(total,2) END),0) n
+                FROM l3_activity WHERE day>=? AND day<=? AND person=?""",(max(args[0][:7]+"-01",self.get("season_launch","")),*args))
             reward = self.store.one("SELECT paid FROM l3_missions WHERE day=? AND person=?",args)
             await interaction.response.send_message(
-                f"🎯 تقدّمك اليوم\n💬 الشات {min(5,counts.get('chat',0))}/5\n🎙️ الفوكال {min(2,counts.get('voice',0))}/2\n🪙 ربحتي {reward['paid'] if reward else 0}/35 Coins من التحديات",ephemeral=True)
+                f"🎯 تقدّمك اليوم\n💬 الشات {min(5,counts.get('chat',0))}/5\n🎙️ الفوكال {min(2,counts.get('voice',0))}/2\n🪙 ربحتي {reward['paid'] if reward else 0}/35 Coins من التحديات\n🔥 الستريك حتى اليوم • {streak['n'] if streak else 0}\n🏆 نقط الموسم • {score['n']}",ephemeral=True)
             return
         if interaction.guild_id != L3_ID or interaction.channel_id != EVENTS_ID:
             return
         custom = (interaction.data or {}).get("custom_id", "")
+        if custom.startswith("l3_quiz_") and not interaction.user.bot:
+            await self.answer_quiz(interaction,custom)
+            return
         if not re.fullmatch(r"l3_vote_[012]", custom) or not interaction.message or interaction.user.bot:
             return
         poll = self.get("poll", {})
@@ -379,6 +634,7 @@ class L3Community(commands.Cog):
             results = "\n".join(f"{game} • {score}" for game, score in zip(poll["games"], scores))
             card = discord.Embed(title=title, description=f"**{winner}** · <t:{stamp}:F>\n\n{results}", colour=0xFFBC42)
             await channel.send(embed=card, allowed_mentions=discord.AllowedMentions.none())
+            self.put("last_game",{"day":start.date().isoformat(),"game":winner,"votes":len(votes)})
             poll.update(winner=winner, votes={})
             self.put("poll", poll)
             if poll["message"]:
@@ -426,7 +682,7 @@ class L3Community(commands.Cog):
                 card = discord.Embed(title=await self.headline(chat,voice),description=text,colour=0x875BFC)
                 card.set_author(name="L3CHRAN NEWS • حصيلة النهار")
                 card.set_footer(text="نقطة كل 30 ثانية للشات وكل 10 دقايق لدخول الفوكال")
-                await channel.send(embed=card,allowed_mentions=discord.AllowedMentions.none())
+                await send_news(channel,card,day,chat,voice)
             self.put("daily",day)
         monday = today - timedelta(days=today.weekday())
         week = monday.isoformat()
@@ -447,7 +703,7 @@ class L3Community(commands.Cog):
                 card.set_footer(text=f"{start} • حتى {(monday-timedelta(days=1)).isoformat()}")
                 await channel.send(embed=card,allowed_mentions=discord.AllowedMentions.none())
             self.put("week",week)
-            self.store.run("DELETE FROM l3_activity WHERE day<?",(start,))
+            self.store.run("DELETE FROM l3_activity WHERE day<?",((monday-timedelta(days=65)).isoformat(),))
 
     async def announce_v4(self, guild):
         key = "announcement_v4_dec2026"
@@ -483,6 +739,10 @@ class L3Community(commands.Cog):
             return
         try:
             async with self.lock:
+                try:
+                    await self.health(guild,datetime.now(PARIS))
+                except Exception:
+                    log.exception("L3 health check failed")
                 await self.setup_rooms(guild)
                 await self.announce_v4(guild)
                 now = datetime.now(PARIS)
@@ -491,7 +751,7 @@ class L3Community(commands.Cog):
                 except Exception:
                     log.exception("L3 event update failed")
                 if not self.get("frozen",{}):
-                    for action in (self.daily_board,self.revive):
+                    for action in (self.daily_board,self.revive,self.season,self.roundup,self.quiz):
                         try:
                             await action(guild,now)
                         except Exception:
