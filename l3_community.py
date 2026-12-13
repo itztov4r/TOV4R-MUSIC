@@ -23,7 +23,7 @@ VOICE_NAMES = {"🌍・Earth", "🤖・AI Voice"}
 DANGER = ("administrator", "manage_guild", "manage_channels", "manage_roles", "manage_webhooks", "ban_members", "kick_members")
 
 
-GAMES = ("Among Us", "CS2", "Minecraft", "Rocket League", "VALORANT")
+GAMES = ("Among Us", "CS2", "Minecraft", "Rocket League", "VALORANT", "Free Fire")
 EVENTS_ID = 1581480751675867166
 
 
@@ -89,8 +89,8 @@ def event_window(now):
 
 
 def choices_for(start):
-    offset = start.date().toordinal() // 7 % len(GAMES)
-    return [GAMES[(offset + i) % len(GAMES)] for i in range(3)]
+    offset = start.date().toordinal() // 7 % (len(GAMES)-1)
+    return [GAMES[(offset + i) % (len(GAMES)-1)] for i in range(3)] + ["Free Fire"]
 
 
 def poll_buttons(games, closed=False):
@@ -150,6 +150,39 @@ class ProfileShop(discord.ui.View):
         return card
 
 
+class BirthdayForm(discord.ui.Modal, title="🎂 تهنئة علنية فـ News"):
+    stamp = discord.ui.TextInput(label="نهار وشهر فقط • خليه خاوي باش تلغي",placeholder="25/12",max_length=5,required=False)
+
+    def __init__(self, cog):
+        super().__init__(timeout=180)
+        self.cog = cog
+
+    async def on_submit(self, i):
+        if i.guild_id != L3_ID or self.cog.get("frozen",{}):
+            return await i.response.send_message("الخدمة موقوفة دابا.",ephemeral=True)
+        value = self.stamp.value.strip()
+        if value:
+            try:
+                day = datetime.strptime(value+"/2000","%d/%m/%Y").strftime("%m-%d")
+            except ValueError:
+                return await i.response.send_message("كتب تاريخ صحيح بحال 25/12 بلا العام.",ephemeral=True)
+            self.cog.store.run("INSERT INTO l7_social(person,bday) VALUES(?,?) ON CONFLICT(person) DO UPDATE SET bday=excluded.bday",(i.user.id,day))
+            msg = "تسجّل النهار والشهر. غادي نهنّيوك فـ News. للإلغاء صيفط نفس الخانة خاوية."
+        else:
+            self.cog.store.run("UPDATE l7_social SET bday=NULL WHERE person=?",(i.user.id,))
+            msg = "تمسح تاريخ عيد الميلاد."
+        await i.response.send_message(msg,ephemeral=True)
+
+
+def squad_view():
+    view = discord.ui.View(timeout=None)
+    for index,name in enumerate(GAMES):
+        view.add_item(discord.ui.Button(label=name,custom_id=f"l7_game_{index}",row=index//3,style=discord.ButtonStyle.primary))
+    for action,name in (("leave","خرج من اللائحة"),("stats","📊 إحصائياتي"),("rep","🤝 شكر عضو"),("birth","🎂 عيد ميلادي")):
+        view.add_item(discord.ui.Button(label=name,custom_id="l7_"+action,row=2))
+    return view
+
+
 class L3Community(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -171,6 +204,7 @@ class L3Community(commands.Cog):
             self.put("v6_week",(today-timedelta(days=today.weekday())).isoformat())
             self.put("season",today.replace(day=1).isoformat())
         self.settle_today()
+        self.init_social()
         self.tick.start()
 
     def cog_unload(self):
@@ -467,9 +501,302 @@ class L3Community(commands.Cog):
         reply = "جاوبتي من قبل." if not first else ("✅ جواب صحيح • +10 Coins" if correct else "الجواب الصحيح هو "+choices[answer])
         await i.response.send_message(reply,ephemeral=True)
 
+    def init_social(self):
+        for schema in (
+            "l7_social(person INTEGER PRIMARY KEY,bday TEXT,greeted INTEGER,rep INTEGER DEFAULT 0,wins INTEGER DEFAULT 0)",
+            "l7_thanks(day TEXT,giver INTEGER,recipient INTEGER,PRIMARY KEY(day,giver))",
+            "l7_team(person INTEGER PRIMARY KEY,game INTEGER,until REAL)",
+            "l7_entries(mid INTEGER PRIMARY KEY,kind TEXT,person INTEGER,deadline REAL,closed INTEGER DEFAULT 0)",
+            "l7_votes(mid INTEGER,person INTEGER,vote INTEGER,PRIMARY KEY(mid,person))"):
+            self.store.run("CREATE TABLE IF NOT EXISTS "+schema)
+        if not self.get("social_start"):
+            self.put("social_start",time.time())
+
+    def squad_card(self,guild):
+        people = [[] for _ in GAMES]
+        for r in self.store.all("SELECT * FROM l7_team WHERE until>? ORDER BY until",(time.time(),)):
+            member = guild.get_member(r["person"])
+            if member and 0<=r["game"]<len(GAMES):
+                people[r["game"]].append(member.mention)
+        card = discord.Embed(title="🎮 شكون واجد يلعب؟",colour=0x875BFC,description=
+            "اختار اللعبة باش يبان اسمك هنا ساعة وحدة. بدّلها أو خرج فوقتما بغيتي. اللائحة كتتحدّث كل دقيقة.\n"
+            "🤝 تقدر تشكر عضو واحد فالنهار. 🎂 تسجيل عيد الميلاد اختياري، والتهنئة كتكون علنية فـ News.")
+        for name,group in zip(GAMES,people):
+            card.add_field(name=name+" • "+str(len(group)),value=" ".join(group[:15])+(f" +{len(group)-15}" if len(group)>15 else "") or "كون أول واحد",inline=False)
+        return card
+
+    async def social_rooms(self,guild,now):
+        base = next((c for c in guild.text_channels if c.name=="💬・general" and public_access(self.bot,guild,c)),None)
+        if not base:
+            return
+        for key,name,topic in (("team","🎮・squad","اختار اللعبة من لوحة السكواد • Free Fire و CS2 و VALORANT والمزيد"),
+                                ("ideas","💡・suggestions","كتب اقتراح واحد فكل ميساج • التصويت مفتوح 72 ساعة")):
+            room = guild.get_channel(self.get(key,0))
+            if room is None:
+                if self.get(key):
+                    continue
+                room = next((c for c in guild.text_channels if c.name==name),None)
+                if not room:
+                    room = await guild.create_text_channel(name,category=base.category,overwrites=base.overwrites,topic=topic,reason="L3CHRAN V7 community")
+                if not public_access(self.bot,guild,room):
+                    continue
+                self.put(key,room.id)
+                log.info("L3 V7 room %s %s",key,room.id)
+        room = guild.get_channel(self.get("team",0))
+        if not room or not public_access(self.bot,guild,room):
+            return
+        self.store.run("DELETE FROM l7_team WHERE until<=?",(time.time(),))
+        card = self.squad_card(guild)
+        state = [f.value for f in card.fields]
+        mid = self.get("team_panel")
+        if mid and self.get("team_state")==state and now.minute!=0:
+            return
+        if mid:
+            try:
+                if self.get("team_state")!=state:
+                    await room.get_partial_message(mid).edit(embed=card,allowed_mentions=discord.AllowedMentions.none())
+                else:
+                    await room.fetch_message(mid)
+                self.put("team_state",state)
+                return
+            except discord.NotFound:
+                pass
+        view = squad_view()
+        msg = await room.send(embed=card,view=view,allowed_mentions=discord.AllowedMentions.none())
+        view.stop()
+        self.put("team_panel",msg.id)
+        self.put("team_state",state)
+        log.info("L3 V7 squad %s",msg.jump_url)
+
+    @commands.Cog.listener()
+    async def on_member_remove(self,member):
+        if member.guild.id==L3_ID:
+            self.store.run("UPDATE l7_social SET bday=NULL WHERE person=?",(member.id,))
+            self.store.run("DELETE FROM l7_team WHERE person=?",(member.id,))
+
+    async def social_action(self,i,custom):
+        async def reply(msg,**kwargs):
+            await i.response.send_message(msg,ephemeral=True,allowed_mentions=discord.AllowedMentions.none(),**kwargs)
+        if self.get("frozen",{}) or not public_access(self.bot,i.guild,i.channel):
+            return await reply("هاد الخدمة موقوفة مؤقتاً.")
+        person = i.user.id
+        if custom.startswith("l7_vote_"):
+            return await self.ballot(i,custom,reply)
+        if i.channel_id!=self.get("team"):
+            return
+        day = datetime.now(PARIS).date().isoformat()
+        if custom=="l7_thanks":
+            target = int(i.data["values"][0])
+            member = i.guild.get_member(target)
+            if not member or member.bot or target==person:
+                return await reply("اختار عضو آخر من السيرفر.")
+            with self.store.db as db:
+                accepted = db.execute("INSERT OR IGNORE INTO l7_thanks VALUES(?,?,?)",(day,person,target)).rowcount
+                if accepted:
+                    db.execute("INSERT INTO l7_social(person,rep) VALUES(?,1) ON CONFLICT(person) DO UPDATE SET rep=rep+1",(target,))
+            return await reply(f"✅ زدنا نقطة شكر لـ {member.mention}." if accepted else "شكرتي شي واحد اليوم، رجع غدا.")
+        if not i.message or i.message.id!=self.get("team_panel"):
+            return await reply("استعمل اللوحة الجديدة.")
+        if custom=="l7_birth":
+            return await i.response.send_modal(BirthdayForm(self))
+        if custom=="l7_rep":
+            view = discord.ui.View(timeout=120)
+            view.add_item(discord.ui.UserSelect(custom_id="l7_thanks",placeholder="شكون عاونك؟"))
+            return await reply("اختار عضو واحد",view=view)
+        if custom=="l7_stats":
+            data = self.store.one("SELECT * FROM l7_social WHERE person=?",(person,)) or {}
+            activity = self.store.one("SELECT voice_seconds FROM activity WHERE guild=? AND user=?",(L3_ID,person)) or {}
+            mins = activity.get("voice_seconds",0)//60
+            return await reply(f"🎙️ وقت الفوكال المحسوب • {mins//60} س و {mins%60} د\n🤝 الشكر • {data.get('rep',0)}\n🎬 مرات الفوز • {data.get('wins',0)}\n"+" · ".join(self.achievements(person)))
+        if custom=="l7_leave":
+            self.store.run("DELETE FROM l7_team WHERE person=?",(person,))
+            return await reply("خرجتي من اللائحة. التحديث فالدقيقة الجاية.")
+        if re.fullmatch("l7_game_[0-5]",custom):
+            game = int(custom[-1])
+            self.store.run("INSERT OR REPLACE INTO l7_team VALUES(?,?,?)",(person,game,time.time()+3600))
+            return await reply(f"✅ تسجّلتي فـ {GAMES[game]} لساعة. غادي تبان فاللائحة فالدقيقة الجاية.")
+
+    async def ballot(self,i,custom,reply):
+        match = re.fullmatch(r"l7_vote_(\d+)_(yes|no|count)",custom)
+        if not match:
+            return
+        mid = int(match[1])
+        row = self.store.one("SELECT * FROM l7_entries WHERE mid=?",(mid,))
+        if not row or i.channel_id!=self.get(row["kind"]):
+            return await reply("سالـى التصويت.")
+        if match[2]=="count":
+            return await reply(self.vote_text(mid,row["kind"]))
+        if row["closed"] or time.time()>=row["deadline"]:
+            return await reply("سالـى التصويت.")
+        if i.user.id==row["person"]:
+            return await reply("مايمكنش تصوّت على المشاركة ديالك.")
+        clip = row["kind"]=="clips"
+        with self.store.db as db:
+            if clip:
+                db.execute("DELETE FROM l7_votes WHERE person=? AND mid IN (SELECT mid FROM l7_entries WHERE kind='clips' AND deadline=?)",(i.user.id,row["deadline"]))
+            db.execute("INSERT OR REPLACE INTO l7_votes VALUES(?,?,?)",(mid,i.user.id,int(match[2]=="yes")))
+        await reply("✅ تسجّل اختيارك. آخر تصويت هو اللي كيتحسب.")
+
+    def vote_text(self,mid,kind):
+        r = self.store.one("SELECT COUNT(*) n,COALESCE(SUM(vote),0) y FROM l7_votes WHERE mid=?",(mid,))
+        return f"🏆 {r['y']} صوت" if kind=="clips" else f"👍 {r['y']}  ·  👎 {r['n']-r['y']}"
+
+    async def intake(self,guild,now,kind):
+        room = guild.get_channel(self.get(kind,0))
+        if not room or not public_access(self.bot,guild,room):
+            return
+        cursor = self.get("cursor_"+kind)
+        if cursor and room.last_message_id and room.last_message_id<=cursor:
+            return
+        after = discord.Object(id=cursor) if cursor else datetime.fromtimestamp(self.get("social_start"),PARIS)
+        clip = kind=="clips"
+        async for msg in room.history(after=after,oldest_first=True,limit=60):
+            if time.time()-msg.created_at.timestamp()<5:
+                break
+            person = msg.author.id
+            valid = (any((a.content_type or "").startswith("video/") for a in msg.attachments) if clip
+                     else len(msg.content.strip())>=8 and not msg.reference and not msg.content.startswith((".","/")))
+            if (not msg.author.bot and not msg.webhook_id and valid and guild.get_member(person)
+                and not self.store.one("SELECT 1 FROM automod_incidents WHERE guild=? AND message=?",(L3_ID,msg.id))
+                and not self.store.one("SELECT 1 FROM l7_entries WHERE mid=?",(msg.id,))):
+                date = msg.created_at.astimezone(PARIS)
+                end = ((date+timedelta(days=7-date.weekday())).replace(hour=0,minute=0,second=0,microsecond=0).timestamp()
+                       if clip else date.timestamp()+259200)
+                limit = 3 if clip else 2
+                n = self.store.one("SELECT COUNT(*) n FROM l7_entries WHERE person=? AND kind=? AND closed=0 AND deadline>?",(person,kind,time.time()))["n"]
+                if end>time.time() and n<limit:
+                    view = discord.ui.View(timeout=None)
+                    actions = [("yes","🏆 كليب السيمانة")] if clip else [("yes","👍 مع"),("no","👎 ضد")]
+                    for value,label in actions+[("count","النتيجة")]:
+                        view.add_item(discord.ui.Button(label=label,custom_id=f"l7_vote_{msg.id}_{value}",style=discord.ButtonStyle.primary if value=="yes" else discord.ButtonStyle.secondary))
+                    try:
+                        await msg.reply(f"التصويت كيسالي <t:{int(end)}:R>",mention_author=False,view=view,allowed_mentions=discord.AllowedMentions.none())
+                    except discord.NotFound:
+                        pass
+                    else:
+                        self.store.run("INSERT OR IGNORE INTO l7_entries VALUES(?,?,?,?,0)",(msg.id,kind,person,end))
+                    finally:
+                        view.stop()
+            self.put("cursor_"+kind,msg.id)
+
+    async def finish_polls(self,guild,now):
+        for kind in ("ideas","clips"):
+            room = guild.get_channel(self.get(kind,0))
+            if not room or not public_access(self.bot,guild,room):
+                continue
+            rows = self.store.all("""SELECT e.*,COUNT(v.person) n FROM l7_entries e LEFT JOIN l7_votes v ON v.mid=e.mid
+                WHERE e.closed=0 AND e.kind=? AND e.deadline<=? GROUP BY e.mid ORDER BY e.deadline,n DESC,e.mid""",(kind,time.time()))
+            if kind=="ideas":
+                for r in rows[:8]:
+                    try:
+                        original = await room.fetch_message(r["mid"])
+                        await original.reply("تسدّ التصويت • "+self.vote_text(r["mid"],kind)+" • النتيجة استشارية",mention_author=False,allowed_mentions=discord.AllowedMentions.none())
+                    except discord.NotFound:
+                        pass
+                    self.store.run("UPDATE l7_entries SET closed=1 WHERE mid=?",(r["mid"],))
+            elif rows and now.hour>=10:
+                news = guild.get_channel(L3_NEWS)
+                if not news or not public_access(self.bot,guild,news):
+                    continue
+                deadline = rows[0]["deadline"]
+                for r in rows:
+                    if r["deadline"]!=deadline or not r["n"]:
+                        break
+                    m = guild.get_member(r["person"])
+                    if not m:
+                        continue
+                    try:
+                        original = await room.fetch_message(r["mid"])
+                    except discord.NotFound:
+                        continue
+                    if not any((a.content_type or "").startswith("video/") for a in original.attachments):
+                        continue
+                    await news.send(f"🎬 **كليب السيمانة** • {m.mention} ربح بـ **{r['n']}** صوت وخدا بادج 🎞️ Director!\n[تفرج فالكليب]({original.jump_url})",allowed_mentions=discord.AllowedMentions.none())
+                    with self.store.db as db:
+                        db.execute("INSERT INTO l7_social(person,wins) VALUES(?,1) ON CONFLICT(person) DO UPDATE SET wins=wins+1",(m.id,))
+                        db.execute("UPDATE l7_entries SET closed=1 WHERE kind='clips' AND deadline=?",(deadline,))
+                    break
+                self.store.run("UPDATE l7_entries SET closed=1 WHERE kind='clips' AND deadline=?",(deadline,))
+
+    async def social_daily(self,guild,now):
+        if now.hour<10 or now.minute%10:
+            return
+        self.store.run("DELETE FROM l7_thanks WHERE day<?",(now.date().isoformat(),))
+        self.store.run("DELETE FROM l7_entries WHERE closed=1 AND deadline<?",(time.time()-604800,))
+        self.store.run("DELETE FROM l7_votes WHERE mid NOT IN (SELECT mid FROM l7_entries)")
+        news = guild.get_channel(L3_NEWS)
+        if not news or not public_access(self.bot,guild,news):
+            return
+        dates = [now.strftime("%m-%d")]
+        if dates[0]=="02-28" and (now+timedelta(days=1)).month==3:
+            dates.append("02-29")
+        for date in dates:
+            rows = self.store.all("SELECT person FROM l7_social WHERE bday=? AND COALESCE(greeted,0)<?",(date,now.year))
+            names = [m.mention for r in rows if (m:=guild.get_member(r["person"]))]
+            if names:
+                for start in range(0,len(names),40):
+                    await news.send("🎂 عيد ميلاد سعيد "+" ".join(names[start:start+40])+"! عام زوين عامر بالضحك والرباح مع العشران 🥳",allowed_mentions=discord.AllowedMentions.none())
+                self.store.run("UPDATE l7_social SET greeted=? WHERE bday=?",(now.year,date))
+        end = now.date().replace(day=1).isoformat()
+        start = (now.date().replace(day=1)-timedelta(days=1)).replace(day=1).isoformat()
+        if self.get("recap")==end:
+            return
+        launch = datetime.fromtimestamp(self.get("social_start"),PARIS).date().isoformat()
+        if launch<end:
+            start = max(start,launch)
+            r = self.store.one("""SELECT COUNT(DISTINCT person) n,COALESCE(SUM(CASE WHEN kind='chat' THEN total ELSE 0 END),0) chat,
+              COALESCE(SUM(CASE WHEN kind='voice' THEN total ELSE 0 END),0) voice FROM l3_activity WHERE day>=? AND day<?""",(start,end))
+            if r["n"]:
+                card = discord.Embed(title="📆 حصيلة الشهر • "+start[:7],description=f"من {start} حتى لآخر الشهر\n👥 {r['n']} عضو نشيط\n💬 {r['chat']} نقطة شات • 🎙️ {r['voice']} نقطة فوكال",colour=0xE45171)
+                await send_news(news,card,start[:7],r["chat"],r["voice"])
+        self.put("recap",end)
+
+    async def review_newcomers(self,guild,now):
+        if not self.store.config(L3_ID)["security_enabled"] or self.get("l7_last_alert",0)>time.time()-1800:
+            return
+        rows = self.store.all("""SELECT user,COUNT(*) n FROM automod_incidents WHERE guild=? AND dismissed=0 AND at>?
+              GROUP BY user HAVING COUNT(*)>=2""",(L3_ID,time.time()-600))
+        recent = [m for r in rows if (m:=guild.get_member(r["user"])) and not m.bot and m.joined_at
+                  and now-m.joined_at<timedelta(days=1) and now-m.created_at<timedelta(days=14)]
+        if len(recent)>=2:
+            names = ", ".join(discord.utils.escape_markdown(m.name) for m in recent[:8])
+            if await self.owner_note(guild,f"⚠️ L3CHRAN • {names}\nحسابات جديدة، تسجلو على كل واحد جوج مخالفات أو أكثر فـ10 دقايق. راجع السجل، هاد المؤشر بوحدو ما كيأكدش أن الحسابات ديال نفس الشخص."):
+                self.put("l7_last_alert",time.time())
+
+    async def social_dispatch(self,guild,now):
+        await self.social_rooms(guild,now)
+        for key in ("clips","ideas"):
+            try:
+                await self.intake(guild,now,key)
+            except Exception:
+                log.exception("L3 V7 intake failed %s",key)
+        if self.get("v7_announced") or not self.get("team_panel") or not self.get("ideas"):
+            return
+        rooms = [guild.get_channel(self.get(k,0)) for k in ("team","ideas","clips")]
+        channel = guild.get_channel(1575858535391297566)
+        if any(not c or not public_access(self.bot,guild,c) for c in rooms+[channel]):
+            return
+        team,ideas,clips = rooms
+        card = discord.Embed(title="🔥 L3CHRAN V7 • فينكم لاعبين Free Fire؟",colour=0xEF4262,
+            description=f"دخل لـ [لوحة السكواد](https://discord.com/channels/{L3_ID}/{team.id}/{self.get('team_panel')}) واختار لعبتك. سميتك كتبان ساعة وتقدر تخرج فوقتما بغيتي. Free Fire حتى هي معانا فالتصويت الجاي ديال الأحد!")
+        card.add_field(name="🎬 كليب السيمانة",value=f"طلّع فيديو ديالك مباشرة فـ {clips.mention} (حتى 3 فالسيمانة). صوت واحد لكل عضو، تقدر تبدلو حتى لنص الليل بين الأحد والاثنين. فالتعادل كيسبق الكليب الأقدم. الرابح كياخد 🎞️ Director.",inline=False)
+        card.add_field(name="💡 شنو نزيدو؟",value=f"كتب اقتراح فـ {ideas.mention} من 8 حروف على الأقل، بلا Reply. جوج اقتراحات مفتوحين لكل عضو. النتيجة كتخرج بوحدها من بعد 72 ساعة.",inline=False)
+        card.add_field(name="🤝 الشكر والبادجات",value=f"فـ {team.mention} تقدر تشكر عضو كل نهار وتشوف وقت الفوكال المحسوب. جمع 5 تشكرات لبادج Helper، ولا 10 سوايع فوكال لبادج Voice Pro. شوفهم فـ `/profile`.",inline=False)
+        card.add_field(name="🎂 عيد ميلادك",value="إلا بغيتي تهنئة علنية فـ News، سجّل النهار والشهر بلا العام فلوحة السكواد. باش تلغي صيفط الخانة خاوية.",inline=False)
+        card.set_footer(text="L3CHRAN • حصيلة شهرية فـ News • توقيت باريس")
+        msg = await channel.send(embed=card,allowed_mentions=discord.AllowedMentions.none())
+        self.put("v7_announced",msg.jump_url)
+        log.info("L3 V7 announcement %s",msg.jump_url)
+
     def achievements(self, person):
         totals = self.store.one("SELECT * FROM l3_rewards WHERE person=?", (person,)) or {}
-        return [label for field, goal, label in MILESTONES if totals.get(field,0) >= goal]
+        badges = [label for field, goal, label in MILESTONES if totals.get(field,0) >= goal]
+        social = self.store.one("SELECT * FROM l7_social WHERE person=?",(person,)) or {}
+        voice = self.store.one("SELECT voice_seconds FROM activity WHERE guild=? AND user=?",(L3_ID,person)) or {}
+        if social.get("wins"): badges.append("🎞️ Director")
+        if social.get("rep",0)>=5: badges.append("🤝 Helper")
+        if voice.get("voice_seconds",0)>=36000: badges.append("🎧 Voice Pro")
+        return badges
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
@@ -534,6 +861,11 @@ class L3Community(commands.Cog):
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction):
+        if interaction.guild_id==L3_ID and interaction.type==discord.InteractionType.component and not interaction.user.bot:
+            key = (interaction.data or {}).get("custom_id","")
+            if key.startswith("l7_"):
+                await self.social_action(interaction,key)
+                return
         if (interaction.guild_id == L3_ID and interaction.channel_id == L3_NEWS
                 and (interaction.data or {}).get("custom_id")=="l3_my_day"):
             args = (datetime.now(PARIS).date().isoformat(),interaction.user.id)
@@ -551,13 +883,14 @@ class L3Community(commands.Cog):
         if custom.startswith("l3_quiz_") and not interaction.user.bot:
             await self.answer_quiz(interaction,custom)
             return
-        if not re.fullmatch(r"l3_vote_[012]", custom) or not interaction.message or interaction.user.bot:
+        if not re.fullmatch(r"l3_vote_[0123]", custom) or not interaction.message or interaction.user.bot:
             return
         poll = self.get("poll", {})
         if interaction.message.id != poll.get("message") or time.time() >= poll["close"]:
             await interaction.response.send_message("هاد التصويت تسدّ.", ephemeral=True)
             return
         choice = int(custom[-1])
+        if choice>=len(poll["games"]): return
         poll["votes"][str(interaction.user.id)] = choice
         self.put("poll", poll)
         game = poll["games"][choice]
@@ -628,7 +961,7 @@ class L3Community(commands.Cog):
             return
         if not poll.get("winner"):
             votes = list(poll["votes"].values())
-            scores = [votes.count(i) for i in range(3)]
+            scores = [votes.count(i) for i in range(len(poll["games"]))]
             winner = poll["games"][scores.index(max(scores))]
             title = "🏆 نتيجة التصويت" if votes else "🎮 اختيار تلقائي • ما تسجّل حتى صوت"
             results = "\n".join(f"{game} • {score}" for game, score in zip(poll["games"], scores))
@@ -790,6 +1123,7 @@ class L3Community(commands.Cog):
         try:
             async with self.lock:
                 try:
+                    await self.review_newcomers(guild,datetime.now(PARIS))
                     await self.health(guild,datetime.now(PARIS))
                 except Exception:
                     log.exception("L3 health check failed")
@@ -801,7 +1135,7 @@ class L3Community(commands.Cog):
                 except Exception:
                     log.exception("L3 event update failed")
                 if not self.get("frozen",{}):
-                    for action in (self.publish_updates,self.daily_board,self.revive,self.season,self.roundup,self.quiz):
+                    for action in (self.social_dispatch,self.finish_polls,self.social_daily,self.publish_updates,self.daily_board,self.revive,self.season,self.roundup,self.quiz):
                         try:
                             await action(guild,now)
                         except Exception:
