@@ -54,6 +54,7 @@ class Monitor(discord.Client):
             await web.TCPSite(self.guard_runner, "::", int(os.getenv("GUARD_PORT", "8571"))).start()
         worker.start()
         report.start()
+        community_news.start()
 
 client = Monitor(intents=intents, allowed_mentions=discord.AllowedMentions.none())
 tree = app_commands.CommandTree(client)
@@ -93,6 +94,8 @@ async def configure_guild(guild):
 @client.event
 async def on_message(message):
     if not message.author.bot:
+        if message.guild and news_source(message.channel):
+            news_counts["chat"] += 1
         record(message.guild, "message", f"💬 @{clean(message.author.name)} كتب ميساج فـ <#{message.channel.id}>")
 
 @client.event
@@ -107,6 +110,8 @@ async def on_member_remove(member):
 async def on_voice_state_update(member, before, after):
     if member.bot or before.channel == after.channel:
         return
+    if news_source(after.channel):
+        news_counts["voice"] += 1
     user = "@" + clean(member.name)
     if not before.channel:
         detail = f"🟢 **دخل للفوكال**\nالعضو {user}\nالروم {clean(after.channel.name)}"
@@ -419,6 +424,110 @@ async def worker():
 @worker.before_loop
 async def ready():
     await client.wait_until_ready()
+
+NEWS_NAME = "📰・l3chran-news"
+NEWS_GUILD = 1575858038676521082
+news_counts = {"chat": 0, "voice": 0}
+
+
+def news_source(channel):
+    if not channel or channel.guild.id != NEWS_GUILD or channel.guild.id != scope.id:
+        return False
+    if channel.name not in {"💬・general", "🇲🇦・darija", "🎮・gaming", "📸・media", "🌍・Earth", "🤖・AI Voice"}:
+        return False
+    permissions = channel.permissions_for(audience(channel.guild))
+    return permissions.view_channel and (permissions.connect if isinstance(channel, discord.VoiceChannel) else permissions.send_messages)
+
+
+def news_card(guild, counts=None):
+    if counts is None:
+        headline = "الميك شاعل والعشران فالواجهة 🎙️"
+        story = "هنا غادي تلقاو أخبار الشات والفوكال. اللي قال «داخل غير خمس دقايق» وعندو ساعتين فالروم، راه غير كنضحكو معاك 😂"
+    else:
+        messages, joins = counts["chat"], counts["voice"]
+        headline = "الشات سخون والكلافيي طالب الكونجي 😂" if messages >= 10 else "الراديو ديال العشران شاعل 🎧"
+        parts = []
+        if messages:
+            parts.append(f"💬 تسجّلو **{messages}** ميساج فالشات العام.")
+        if joins:
+            parts.append(f"🎙️ تسجّلات **{joins}** مرّات ديال الدخول للفوكال العام.")
+        parts.append("دابا السؤال المهم، شكون غادي ينظّم الماتش؟ 🎮" if joins else "مراسلنا باقي كيقلب على أول واحد قال «المهم نختاصرو» 😂")
+        story = "\n\n".join(parts)
+    card = discord.Embed(title=headline, description=story, colour=0x8B5CF6, timestamp=discord.utils.utcnow())
+    card.set_author(name="L3CHRAN NEWS", icon_url=str(guild.icon.url) if guild.icon else None)
+    card.set_footer(text="أخبار العشران • " + ("حصيلة الساعة" if counts else "العدد الأول"))
+    return card
+
+
+async def prepare_news(guild):
+    channels = await guild.fetch_channels()
+    if any(c.name == NEWS_NAME for c in channels):
+        logging.warning("NEWS existing channel, skipping creation")
+        return
+    categories = [c for c in guild.categories if c.name == "📌・INFORMATION"]
+    if len(categories) != 1:
+        logging.warning("NEWS category unavailable")
+        return
+    category = categories[0]
+    perms = category.permissions_for(guild.me)
+    print("NEWS capability", perms.manage_channels, perms.manage_roles, perms.send_messages, perms.embed_links, flush=True)
+    if not perms.manage_channels:
+        return
+    options = {}
+    if perms.manage_roles:
+        overwrites = category.overwrites
+        for role in (guild.default_role, audience(guild)):
+            entry = category.overwrites_for(role)
+            entry.send_messages = False
+            entry.create_public_threads = False
+            entry.create_private_threads = False
+            entry.send_messages_in_threads = False
+            overwrites[role] = entry
+        own = category.overwrites_for(guild.me)
+        own.update(view_channel=True, send_messages=True, embed_links=True)
+        overwrites[guild.me] = own
+        options["overwrites"] = overwrites
+    channel = await guild.create_text_channel(NEWS_NAME, category=category, topic="نشرات العشران بالدارجة • حصيلة الشات والفوكال العام", reason="L3CHRAN NEWS launch", **options)
+    print("NEWS channel", channel.id, flush=True)
+    client.news_id = channel.id
+    if news_ready(channel):
+        await channel.send(embed=news_card(guild))
+        print("NEWS launch delivered", flush=True)
+
+
+def news_ready(channel):
+    if not channel or channel.name != NEWS_NAME:
+        return False
+    perms = channel.permissions_for(channel.guild.me)
+    visible = channel.permissions_for(audience(channel.guild))
+    print("NEWS permissions", visible.view_channel, visible.send_messages, perms.send_messages, perms.embed_links, flush=True)
+    return visible.view_channel and perms.view_channel and perms.send_messages and perms.embed_links
+
+
+@tasks.loop(hours=1)
+async def community_news():
+    guild = client.get_guild(scope.id)
+    if not guild or guild.id != NEWS_GUILD or guild.unavailable:
+        return
+    try:
+        if community_news.current_loop == 0:
+            await prepare_news(guild)
+            return
+        counts = news_counts.copy()
+        news_counts.update(chat=0, voice=0)
+        if counts["chat"] < 10 and counts["voice"] < 5:
+            return
+        channel = guild.get_channel(getattr(client, "news_id", 0))
+        if news_ready(channel):
+            await channel.send(embed=news_card(guild, counts))
+    except discord.HTTPException as error:
+        logging.warning("NEWS failed status=%s code=%s", error.status, error.code)
+
+
+@community_news.before_loop
+async def news_ready_client():
+    await client.wait_until_ready()
+
 
 client.run(os.environ["DISCORD_TOKEN"])
 
