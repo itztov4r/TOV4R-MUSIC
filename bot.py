@@ -444,61 +444,76 @@ news_counts = {"chat": 0, "voice": 0}
 def news_source(channel):
     if not channel or channel.guild.id != NEWS_GUILD or channel.guild.id != scope.id:
         return False
-    if channel.name not in {"💬・general", "🇲🇦・darija", "🎮・gaming", "📸・media", "🎬・clips", "🌍・Earth", "🤖・AI Voice"}:
+    if channel.name not in {"💬・general", "🇲🇦・darija", "🎮・gaming", "📸・media", "🎬・clips", "🌐・tov4r-community", "🌍・Earth", "🤖・AI Voice"}:
         return False
     permissions = channel.permissions_for(audience(channel.guild))
     return permissions.view_channel and (permissions.connect if isinstance(channel, discord.VoiceChannel) else permissions.send_messages)
 
 
-def news_card(guild, counts=None):
-    if counts is None:
-        headline = "الميك شاعل والعشران فالواجهة 🎙️"
-        story = "هنا غادي تلقاو أخبار الشات والفوكال. اللي قال «داخل غير خمس دقايق» وعندو ساعتين فالروم، راه غير كنضحكو معاك 😂"
-    else:
-        messages, joins = counts["chat"], counts["voice"]
-        headline = "الشات سخون والكلافيي طالب الكونجي 😂" if messages >= 10 else "الراديو ديال العشران شاعل 🎧"
-        parts = []
-        if messages:
-            parts.append(f"💬 تسجّلو **{messages}** ميساج فالشات العام.")
-        if joins:
-            parts.append(f"🎙️ تسجّلات **{joins}** مرّات ديال الدخول للفوكال العام.")
-        parts.append("دابا السؤال المهم، شكون غادي ينظّم الماتش؟ 🎮" if joins else "مراسلنا باقي كيقلب على أول واحد قال «المهم نختاصرو» 😂")
-        story = "\n\n".join(parts)
-    card = discord.Embed(title=headline, description=story, colour=0x8B5CF6, timestamp=discord.utils.utcnow())
-    card.set_author(name="L3CHRAN NEWS", icon_url=str(guild.icon.url) if guild.icon else None)
-    card.set_footer(text="أخبار العشران • " + ("حصيلة الساعة" if counts else "العدد الأول"))
-    return card
-
-
 NEWS_CHANNEL_ID = 1581479288996372533
 
 
-def news_ready(channel):
-    if not channel or channel.name != NEWS_NAME:
-        return False
-    perms = channel.permissions_for(channel.guild.me)
-    visible = channel.permissions_for(audience(channel.guild))
-    print("NEWS permissions", visible.view_channel, visible.send_messages, perms.send_messages, perms.embed_links, flush=True)
-    return visible.view_channel and perms.view_channel and perms.send_messages and perms.embed_links
+def news_card(guild, counts):
+    messages, joins = counts["chat"], counts["voice"]
+    if messages and joins:
+        headline = "العشران بين الشات والميك 🎙️"
+    elif joins:
+        headline = "ألو ألو، واش الصوت واصل؟ 🎧"
+    else:
+        headline = "مراسلنا من قلب الشات 💬"
+    parts = []
+    if messages:
+        parts.append(f"💬 عدد الميساجات فالشات العام • **{messages}**")
+    if joins:
+        parts.append(f"🎙️ عدد الدخولات للفوكال العام • **{joins}**")
+    card = discord.Embed(title=headline, description="\n\n".join(parts), colour=0x8B5CF6, timestamp=discord.utils.utcnow())
+    card.set_author(name="L3CHRAN NEWS", icon_url=str(guild.icon.url) if guild.icon else None)
+    card.set_footer(text="أخبار العشران • آخر المستجدات")
+    return card
 
 
-@tasks.loop(hours=1)
+async def launch_update(channel):
+    if time.time() > 1797126361 or not channel.permissions_for(channel.guild.me).read_message_history:
+        return
+    title = "ثلاثة ديال القنوات جداد فالعشران 🎉"
+    async for message in channel.history(limit=25):
+        if message.author.id == client.user.id and any(e.title == title for e in message.embeds):
+            return
+    card = discord.Embed(title=title, colour=0x8B5CF6, timestamp=discord.utils.utcnow(),
+        description="🎬 <#1581480752690892810> ورّينا أحسن لقطة عندك، وحتى الفيل اللي ضحّك السكواد 😂\n\n"
+                    "🎉 <#1581480751675867166> هنا تلقاو مواعيد اللعب والأنشطة.\n\n"
+                    "🏆 <#1581480750178369567> شكون غادي يربح لقب نجم الأسبوع؟ النتيجة نهار الاثنين!")
+    card.set_author(name="L3CHRAN NEWS")
+    card.set_footer(text="نشرة الشات والفوكال كل ربع ساعة ملي كيكون نشاط جديد")
+    sent = await channel.send(embed=card)
+    print("NEWS bulletin delivered", sent.id, flush=True)
+
+
+@tasks.loop(minutes=15)
 async def community_news():
     guild = client.get_guild(scope.id)
     if not guild or guild.id != NEWS_GUILD or guild.unavailable:
         return
+    channel = guild.get_channel(NEWS_CHANNEL_ID)
+    if not channel or not channel.permissions_for(audience(guild)).view_channel:
+        logging.warning("NEWS destination unavailable")
+        return
+    perms = channel.permissions_for(guild.me)
+    if not (perms.view_channel and perms.send_messages and perms.embed_links):
+        logging.warning("NEWS posting permission missing")
+        return
     try:
         if community_news.current_loop == 0:
-            if news_ready(guild.get_channel(NEWS_CHANNEL_ID)):
-                print("NEWS ready", flush=True)
+            print("NEWS scheduler ready 15m history", perms.read_message_history, flush=True)
+            await launch_update(channel)
             return
         counts = news_counts.copy()
-        news_counts.update(chat=0, voice=0)
-        if counts["chat"] < 10 and counts["voice"] < 5:
+        if not any(counts.values()):
             return
-        channel = guild.get_channel(NEWS_CHANNEL_ID)
-        if news_ready(channel):
-            await channel.send(embed=news_card(guild, counts))
+        sent = await channel.send(embed=news_card(guild, counts))
+        for kind, total in counts.items():
+            news_counts[kind] -= total
+        print("NEWS activity delivered", sent.id, flush=True)
     except discord.HTTPException as error:
         logging.warning("NEWS failed status=%s code=%s", error.status, error.code)
 
