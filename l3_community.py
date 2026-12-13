@@ -732,6 +732,56 @@ class L3Community(commands.Cog):
         self.put(key, sent.jump_url)
         log.info("V4 announcement delivered %s",sent.jump_url)
 
+    async def publish_updates(self, guild):
+        # Register member-facing changes here. Never relay raw logs or private reports.
+        updates = (
+            ("v56_rewards",1575858535391297566,"🏆 الموسم ديال العشران بدا!",
+             f"شكون غادي يطلع للبوديوم هاد الشهر؟ 🥇 **150 Coins**  🥈 **100 Coins**  🥉 **50 Coins**\n"
+             "كل نهار تقدر تجمع حتى **9 نقط** للموسم، 5 من الشات و4 من الفوكال. فالتعادل كيسبق اللي شارك فأيام أكثر، ومن بعد الحساب الأقدم.",
+             (("🎯 تحديات كل نهار",f"مع 10:00 فـ <#{L3_NEWS}>، ضغط على **شوف تقدّمي اليوم** باش تشوف النقط ديالك بوحدك.\n"
+               "💬 5 نقط فالشات العام = **10 Coins** (رسالة كل 30 ثانية)\n"
+               "🎙️ جوج دخولات لـ Earth ولا AI Voice بفارق 10 دقايق على الأقل = **10 Coins**\n"
+               "كمّل بجوج وزيد **15 Coins**، المجموع **35 Coins** فالنهار!"),
+              ("🔥 الستريك","شارك كل نهار فالشات ولا الفوكال العام. كل 7 أيام متتابعة كتربح **30 Coins** زيادة."),
+              ("⚡ تحدّي الأربعاء",f"من 20:00 حتى 21:00 فـ <#{EVENTS_ID}>. عندك محاولة وحدة، والجواب الصحيح كيربّحك **10 Coins**."),
+              ("🪙 المكافآت كتوصلك بوحدها","شوف رصيدك بـ `/wallet` وبدّل اللوك ديالك بـ `/shop`."))),
+            ("v56_news",L3_NEWS,"📰 شنو تبدّل فـ L3CHRAN NEWS؟",
+             "الشات ولا الميكرو، شكون غادي يربح هاد السيمانة؟ 👀",
+             (("🌙 حصيلة النهار","مع 22:00، إلا كان نشاط، غادي تشوفو نقط الشات والفوكال فصورة وحدة."),
+              ("🌟 عضو الأسبوع","كل اثنين مع 10:00 كنعلنو على نجم السيمانة اللي فاتت حسب نقط المنافسة، ومعاه حصيلة النشاط ولعبة الأحد إلا كانت. المقارنة كتبدا منين يتجمعو جوج سيمانات كاملين."),
+              ("💬 إلا سكت الشات","من بعد 3 سوايع ديال السكوت، البوت يقدر يطرح سؤال فـ general بين 12:00 و21:00، مرة وحدة فالنهار وبلا منشن."),
+              ("🛡️ تنظيم السيرفر","زدنا متابعة النشاط وتقارير خاصة بالإدارة. إلا لاحظتو شي مشكل بلّغو الستاف.")))
+        )
+        for tag,cid,title,body,fields in updates:
+            key = "public_update:"+tag
+            previous = self.get(key)
+            if isinstance(previous,str):
+                continue
+            room = guild.get_channel(cid)
+            if not room or not public_access(self.bot,guild,room):
+                continue
+            marker = "L3CHRAN • V5 + V6 • توقيت باريس • "+("ANNONCE" if cid!=L3_NEWS else "NEWS")
+            try:
+                if previous:
+                    if time.time()-previous < 300:
+                        continue
+                    found = await anext((msg async for msg in room.history(limit=50)
+                                  if msg.author.id==self.bot.user.id and any(e.footer.text==marker and e.title==title for e in msg.embeds)),None)
+                    if found:
+                        self.put(key,found.jump_url)
+                        log.info("L3 update confirmed %s",found.jump_url)
+                        continue
+                card = discord.Embed(title=title,description=body,colour=0xEF4262 if cid==L3_NEWS else 0x875BFC)
+                for name,value in fields:
+                    card.add_field(name=name,value=value,inline=False)
+                card.set_footer(text=marker)
+                self.put(key,time.time())
+                sent = await room.send(embed=card,allowed_mentions=discord.AllowedMentions.none())
+                self.put(key,sent.jump_url)
+                log.info("L3 update delivered %s",sent.jump_url)
+            except discord.HTTPException:
+                log.exception("L3 update delivery failed %s",tag)
+
     @tasks.loop(minutes=1)
     async def tick(self):
         guild = self.bot.get_guild(L3_ID)
@@ -751,7 +801,7 @@ class L3Community(commands.Cog):
                 except Exception:
                     log.exception("L3 event update failed")
                 if not self.get("frozen",{}):
-                    for action in (self.daily_board,self.revive,self.season,self.roundup,self.quiz):
+                    for action in (self.publish_updates,self.daily_board,self.revive,self.season,self.roundup,self.quiz):
                         try:
                             await action(guild,now)
                         except Exception:
