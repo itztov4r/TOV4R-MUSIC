@@ -160,15 +160,24 @@ class CommunitySocial(commands.Cog):
     @app_commands.guild_only()
     @app_commands.command(description="Save or remove your optional birthday (day and month only)")
     async def birthday(self,i:discord.Interaction,day:app_commands.Range[int,1,31]|None=None,month:app_commands.Range[int,1,12]|None=None,share:bool=False,remove:bool=False):
+        v7 = i.guild_id == 1575858038676521082 and hasattr(self.bot,"l3")
         if remove:
+            if v7:
+                self.bot.store.run("UPDATE l7_social SET bday=NULL WHERE person=?",(i.user.id,))
             self.bot.store.run("DELETE FROM community_birthdays WHERE guild=? AND user=?",(i.guild_id,i.user.id))
             return await reply(i,"Birthday removed. Previous announcements are not automatically deleted.")
         if day is None and month is None:
+            if v7:
+                opt=self.bot.store.one("SELECT bday FROM l7_social WHERE person=? AND bday IS NOT NULL",(i.user.id,))
+                if opt:
+                    return await reply(i,"🎂 "+opt["bday"][3:]+"/"+opt["bday"][:2]+" • News (Paris) • remove:True للإلغاء")
             r=self.bot.store.one("SELECT month,day,shared FROM community_birthdays WHERE guild=? AND user=?",(i.guild_id,i.user.id))
             return await reply(i,f"Saved: {r['day']:02d}/{r['month']:02d} • {'shared' if r['shared'] else 'private'}" if r else "No birthday saved. Day and month only; sharing is optional.")
         if day is None or month is None: raise ValueError("Provide day and month, or use remove:True.")
         birthday_date(month,day)
         if share and not community_channel(self.bot,i.guild): raise ValueError("Community channel unavailable.")
+        if v7:
+            self.bot.store.run("UPDATE l7_social SET bday=NULL WHERE person=?",(i.user.id,))
         self.bot.store.run("INSERT INTO community_birthdays(guild,user,month,day,shared) VALUES(?,?,?,?,?) ON CONFLICT(guild,user) DO UPDATE SET month=excluded.month,day=excluded.day,shared=excluded.shared",(i.guild_id,i.user.id,month,day,int(share)))
         await reply(i,"Birthday saved. "+("Your display name may be announced on your birthday in the community channel (UTC), without a ping." if share else "Private; no announcement."))
 
@@ -198,6 +207,8 @@ async def social_tick(bot):
     for r in bot.store.all("SELECT * FROM community_birthdays WHERE shared=1 AND month=? AND day=? AND last_notice<>? LIMIT 20",(now.month,now.day,now.date().isoformat())):
         g=bot.get_guild(r["guild"])
         if not g or g.unavailable: continue
+        if g.id == 1575858038676521082 and hasattr(bot,"l3") and bot.store.one("SELECT 1 FROM l7_social WHERE person=? AND bday IS NOT NULL",(r["user"],)):
+            continue
         c=community_channel(bot,g)
         m=g.get_member(r["user"])
         if not c or not m or not c.permissions_for(m).view_channel: continue
