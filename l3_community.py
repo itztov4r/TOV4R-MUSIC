@@ -106,6 +106,9 @@ class L3Community(commands.Cog):
         self.store.run("CREATE TABLE IF NOT EXISTS l3_activity (day TEXT, person INTEGER, kind TEXT, total INTEGER, last REAL, PRIMARY KEY(day,person,kind))")
         self.store.run("""CREATE TABLE IF NOT EXISTS l3_rewards(
             person INTEGER PRIMARY KEY, day TEXT, earned INTEGER, chat INTEGER, voice INTEGER, days INTEGER)""")
+        self.store.run("""CREATE TABLE IF NOT EXISTS l3_missions(
+            day TEXT, person INTEGER, paid INTEGER, PRIMARY KEY(day,person))""")
+        self.settle_today()
         self.tick.start()
 
     def cog_unload(self):
@@ -152,6 +155,68 @@ class L3Community(commands.Cog):
                        (L3_ID,person,STARTER_CREDITS))
             db.execute("UPDATE cosmetic_wallet SET credits=credits+? WHERE guild=? AND user=?",
                        (gain + bonus + (10 if fresh else 0), L3_ID,person))
+
+            self.pay_missions(db, day, person)
+
+    def pay_missions(self, db, day, person):
+        counts = dict(db.execute("SELECT kind,total FROM l3_activity WHERE day=? AND person=?", (day,person)).fetchall())
+        chat, voice = counts.get("chat",0)>=5, counts.get("voice",0)>=2
+        due = 10*chat + 10*voice + 15*(chat and voice)
+        if not due:
+            return
+        prev = db.execute("SELECT paid FROM l3_missions WHERE day=? AND person=?", (day,person)).fetchone()
+        delta = due - (prev[0] if prev else 0)
+        if delta>0 and db.execute("UPDATE cosmetic_wallet SET credits=credits+? WHERE guild=? AND user=?",
+                                 (delta,L3_ID,person)).rowcount:
+            db.execute("INSERT OR REPLACE INTO l3_missions VALUES(?,?,?)",(day,person,due))
+
+    def settle_today(self):
+        day = datetime.now(PARIS).date().isoformat()
+        with self.store.db as db:
+            for row in db.execute("SELECT DISTINCT person FROM l3_activity WHERE day=?",(day,)).fetchall():
+                self.pay_missions(db, day, row[0])
+            db.execute("DELETE FROM l3_missions WHERE day<?",(day,))
+
+    async def daily_board(self,guild,now):
+        day = now.date().isoformat()
+        if now.hour < 10 or self.get("board_day")==day or not self.get("board_enabled",True):
+            return
+        channel = guild.get_channel(L3_NEWS)
+        if not channel or not public_access(self.bot,guild,channel):
+            return
+        self.settle_today()
+        card = discord.Embed(title="🎯 تحديات اليوم • 35 Coins",colour=0x9B75FF,
+            description="💬 جمع 5 نقاط فالشات العام • **+10**\nكل 30 ثانية كتتحسب رسالة وحدة.\n\n🎙️ دخل لـ Earth أو AI Voice جوج مرات بفارق 10 دقايق على الأقل • **+10**\n\n🏆 كمّل بجوج • **+15** زيادة\nالمكافآت كتوصل بوحدها. شوف الرصيد فـ /wallet")
+        card.set_footer(text=f"L3CHRAN • {day} • كتعاود من الصفر فنص الليل بتوقيت باريس")
+        view = discord.ui.View(timeout=None)
+        view.add_item(discord.ui.Button(label="شوف تقدّمي اليوم",custom_id="l3_my_day",style=discord.ButtonStyle.primary))
+        await channel.send(embed=card,view=view,allowed_mentions=discord.AllowedMentions.none())
+        view.stop()
+        self.put("board_day",day)
+
+    async def revive(self,guild,now):
+        day = now.date().isoformat()
+        if not (12<=now.hour<21 and now.minute%5==0) or self.get("prompt_day")==day or not self.get("prompt_enabled",True):
+            return
+        rooms = [c for c in guild.text_channels if c.name=="💬・general" and public_access(self.bot,guild,c)]
+        if len(rooms)!=1:
+            return
+        room = rooms[0]
+        latest = [m async for m in room.history(limit=1)]
+        if not latest or latest[0].author.bot or latest[0].webhook_id or now-latest[0].created_at < timedelta(hours=3):
+            return
+        if room.last_message_id and room.last_message_id != latest[0].id:
+            return
+        questions = ("🎮 شنو اللعبة اللي باغين نجربوها مجموعين هاد السيمانة؟",
+                     "🎤 شكون عندو شي لقطة مضحكة من آخر گيم؟",
+                     "🕹️ إلا قدرتو ترجعو لعبة قديمة وحدة، شنو تختارو؟",
+                     "🏆 شنو أحسن نصيحة عطاها ليك شي واحد فگيم؟",
+                     "🌍 إلا صايبنا عالم Minecraft، شنو أول حاجة نبنيو؟")
+        index = self.get("prompt_index",0)
+        if self.get("prompt_enabled",True):
+            await room.send(questions[index%len(questions)],allowed_mentions=discord.AllowedMentions.none())
+            self.put("prompt_day",day)
+            self.put("prompt_index",index+1)
 
     def achievements(self, person):
         totals = self.store.one("SELECT * FROM l3_rewards WHERE person=?", (person,)) or {}
@@ -220,6 +285,14 @@ class L3Community(commands.Cog):
 
     @commands.Cog.listener()
     async def on_interaction(self, interaction):
+        if (interaction.guild_id == L3_ID and interaction.channel_id == L3_NEWS
+                and (interaction.data or {}).get("custom_id")=="l3_my_day"):
+            args = (datetime.now(PARIS).date().isoformat(),interaction.user.id)
+            counts = {r["kind"]:r["total"] for r in self.store.all("SELECT kind,total FROM l3_activity WHERE day=? AND person=?",args)}
+            reward = self.store.one("SELECT paid FROM l3_missions WHERE day=? AND person=?",args)
+            await interaction.response.send_message(
+                f"🎯 تقدّمك اليوم\n💬 الشات {min(5,counts.get('chat',0))}/5\n🎙️ الفوكال {min(2,counts.get('voice',0))}/2\n🪙 ربحتي {reward['paid'] if reward else 0}/35 Coins من التحديات",ephemeral=True)
+            return
         if interaction.guild_id != L3_ID or interaction.channel_id != EVENTS_ID:
             return
         custom = (interaction.data or {}).get("custom_id", "")
@@ -417,6 +490,12 @@ class L3Community(commands.Cog):
                     await self.weekly_event(guild,now)
                 except Exception:
                     log.exception("L3 event update failed")
+                if not self.get("frozen",{}):
+                    for action in (self.daily_board,self.revive):
+                        try:
+                            await action(guild,now)
+                        except Exception:
+                            log.exception("L3 %s failed",action.__name__)
                 await self.digest(guild,now)
         except Exception:
             log.exception("L3 community update failed")
