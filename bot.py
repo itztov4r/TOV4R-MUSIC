@@ -1,4 +1,7 @@
 import os
+import json
+import re
+import hashlib
 import time
 import hmac
 from aiohttp import web
@@ -50,6 +53,7 @@ class Monitor(discord.Client):
             await self.guard_runner.setup()
             await web.TCPSite(self.guard_runner, "::", int(os.getenv("GUARD_PORT", "8571"))).start()
         worker.start()
+        report.start()
 
 client = Monitor(intents=intents, allowed_mentions=discord.AllowedMentions.none())
 tree = app_commands.CommandTree(client)
@@ -286,6 +290,83 @@ def bulletin(guild, rows):
         size += length + 10
         included.append((event_id,))
     return card, included
+
+
+def public_layout(guild):
+    layout = []
+    for category, channels in guild.by_category():
+        visible = []
+        for channel in channels:
+            public = channel.permissions_for(guild.default_role)
+            if not public.view_channel or not channel.permissions_for(guild.me).view_channel:
+                continue
+            voice = isinstance(channel, (discord.VoiceChannel, discord.StageChannel))
+            visible.append([channel.name, str(channel.type), public.connect if voice else public.send_messages])
+        if visible:
+            show = category and category.permissions_for(guild.default_role).view_channel and category.permissions_for(guild.me).view_channel
+            layout.append([category.name if show else None, visible])
+    return layout
+
+
+def layout_key(layout):
+    return hashlib.sha256(json.dumps(layout).encode()).hexdigest()[:16]
+
+
+async def apply_room(guild, layout, request):
+    if not isinstance(request, dict) or request.get("guild") != str(guild.id):
+        return "invalid guild"
+    if not isinstance(request.get("expires"), int) or not 0 < request["expires"] - time.time() <= 600:
+        return "expired"
+    kind, name = request.get("type"), request.get("name")
+    if kind not in ("text", "voice") or not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,49}", name):
+        return "invalid channel"
+    if request.get("layout") != layout_key(layout):
+        return "layout changed"
+    categories = [c for c in guild.categories if c.name == request.get("category")]
+    if len(categories) != 1:
+        return "ambiguous category"
+    category = categories[0]
+    perms = category.permissions_for(guild.me)
+    if not (category.permissions_for(guild.default_role).view_channel and perms.view_channel and perms.manage_channels):
+        return "permission denied"
+    if any(c.name.casefold() == name for c in await guild.fetch_channels()):
+        return "already exists"
+    create = guild.create_voice_channel if kind == "voice" else guild.create_text_channel
+    created = await create(name, category=category, reason="L3CHRAN approved room request")
+    state.log("result", f"تخلق {created.mention} من الطلب ديالك")
+    return "created"
+
+
+@tasks.loop(minutes=5)
+async def report():
+    guild = client.get_guild(scope.id)
+    if not guild or guild.unavailable or not guild.me:
+        return
+    try:
+        layout = public_layout(guild)
+        key = layout_key(layout)
+        counts = dict(state.db.execute(
+            "SELECT kind,count(*) FROM events WHERE ts>=unixepoch()-86400 AND kind IN ('message','voice_join','voice_leave','audit') GROUP BY kind"
+        ))
+        print("L3_ACTIVITY", key, json.dumps([guild.member_count, counts]), flush=True)
+        if getattr(client, "last_layout", None) != key:
+            for index, (category, channels) in enumerate(layout):
+                for offset in range(0, len(channels), 6):
+                    print("L3_LAYOUT", key, index, offset, json.dumps([category, channels[offset:offset+6]], ensure_ascii=False), flush=True)
+            print("L3_COMPLETE", key, len(layout), flush=True)
+            client.last_layout = key
+        raw = os.getenv("L3_APPROVED_ROOM")
+        if raw and not getattr(client, "room_checked", False):
+            client.room_checked = True
+            result = await apply_room(guild, layout, json.loads(raw))
+            print("L3_ROOM", result, flush=True)
+    except Exception as error:
+        logging.warning("L3 overview error %s", type(error).__name__)
+
+
+@report.before_loop
+async def report_ready():
+    await client.wait_until_ready()
 
 
 @tasks.loop(seconds=15)
