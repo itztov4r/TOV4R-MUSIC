@@ -103,9 +103,14 @@ async def on_member_remove(member):
 async def on_voice_state_update(member, before, after):
     if member.bot or before.channel == after.channel:
         return
-    old = before.channel.name if before.channel else "—"
-    new = after.channel.name if after.channel else "—"
-    record(member.guild, "voice_join" if after.channel else "voice_leave", f"🎧 {member} · {old} → {new}")
+    user = "@" + clean(member.name)
+    if not before.channel:
+        detail = f"🟢 **دخل للفوكال**\nالعضو {user}\nالروم {clean(after.channel.name)}"
+    elif not after.channel:
+        detail = f"🔴 **خرج من الفوكال**\nالعضو {user}\nالروم {clean(before.channel.name)}"
+    else:
+        detail = f"🔄 **بدّل الفوكال**\nالعضو {user}\nمن {clean(before.channel.name)}\nلـ {clean(after.channel.name)}"
+    record(member.guild, "voice_join" if after.channel else "voice_leave", detail)
 
 async def audit_username(guild, user, user_id):
     if user_id is None:
@@ -135,19 +140,23 @@ def audit_detail(entry, actor, label, subject):
     before, after = entry.before, entry.after
     if action in ("member_move", "member_disconnect"):
         count = getattr(entry.extra, "count", None)
-        who = f"{count} عضو" if count else "أعضاء"
+        who = "عضو واحد" if count == 1 else f"{count} أعضاء" if count else "عدد غير محدد"
         if action == "member_disconnect":
-            return f"{actor} خرّج {who} من الفوكال"
+            return f"**إخراج من الفوكال**\nالمنفّذ {actor}\nخرج {who} · Discord ما عطاش الأسماء"
         channel = getattr(entry.extra, "channel", None)
         dest = getattr(channel, "name", None)
-        return f"{actor} نقل {who}" + (f" لفوكال {clean(dest)}" if dest else " لفوكال آخر")
+        return f"**نقل {who}**\nالمنفّذ {actor}" + (f"\nللروم {clean(dest)}" if dest else "")
+    if action in ("channel_create", "channel_delete", "role_create", "role_delete"):
+        title = {"channel_create": "إنشاء قناة", "channel_delete": "حذف قناة",
+                 "role_create": "إنشاء رول", "role_delete": "حذف رول"}[action]
+        return f"**{title}**\nالمنفّذ {actor}\nالاسم {label}"
     parts = []
     if action == "member_role_update":
         for side, verb in ((after, "زاد"), (before, "حيّد")):
             roles = getattr(side, "roles", [])
             if roles:
                 parts.append(verb + " رول " + "، ".join(clean(getattr(r, "name", None) or "باسم غير متاح") for r in roles))
-        return f"{actor} · {label} · " + ("، ".join(parts) or "بدّل الرولات، تفاصيل التغيير ما وصلاتش")
+        return "**" + ("، ".join(parts) or "تغيير الرولات") + f"**\nالمنفّذ {actor}\nالعضو {label}"
     if action.startswith("overwrite_"):
         title = {"overwrite_create":"زاد استثناء ديال الصلاحيات", "overwrite_update":"بدّل استثناء ديال الصلاحيات", "overwrite_delete":"حيّد استثناء ديال الصلاحيات"}[action]
         def flags(side, name):
@@ -159,7 +168,7 @@ def audit_detail(entry, actor, label, subject):
             new = "سماح" if perm in new_allow else "منع" if perm in new_deny else "موروث"
             if old != new:
                 parts.append(f"{perm} ({old} → {new})")
-        return f"{actor} {title} فـ {label} لـ {subject}" + (" · " + "، ".join(parts) if parts else "")
+        return f"**{title}**\nالمنفّذ {actor}\nالقناة {label}\nالعضو أو الرول {subject}" + ("\n" + "\n".join(parts) if parts else "")
     fields = {"name":"الاسم", "nick":"اللقب", "mute":"كتم الميكرو", "deaf":"كتم السمع", "timed_out_until":"نهاية الـtimeout", "topic":"وصف القناة", "slowmode_delay":"الـslowmode بالثواني", "user_limit":"عدد البلايص", "bitrate":"جودة الصوت", "nsfw":"تقييد السن", "position":"الترتيب", "hoist":"عرض الرول بوحدو", "mentionable":"منشن الرول", "colour":"اللون"}
     for key, name in fields.items():
         if hasattr(before, key) or hasattr(after, key):
@@ -167,7 +176,7 @@ def audit_detail(entry, actor, label, subject):
             if old != new:
                 parts.append(f"{name} ({shown(old)} → {shown(new)})")
     titles = {"member_update":"بدّل إعدادات العضو", "channel_update":"بدّل إعدادات القناة", "channel_delete":"مسح القناة", "channel_create":"خلق قناة", "role_create":"خلق رول", "role_update":"بدّل الرول", "role_delete":"مسح الرول", "bot_add":"زاد البوت", "ban":"عطى بان لـ", "kick":"طرد", "unban":"حيّد البان على", "webhook_create":"خلق webhook"}
-    return f"{actor} {titles.get(action, action)} {label}" + (" · " + "، ".join(parts) if parts else "")
+    return f"**{titles.get(action, action)}**\nالمنفّذ {actor}\nالهدف {label}" + ("\n" + "\n".join(parts) if parts else "")
 
 
 @client.event
@@ -264,7 +273,7 @@ async def worker():
         batch = []
         size = 0
         for row in rows:
-            length = len(f"<t:{row[1]}:t> {row[2]}".encode("utf-16-le")) // 2 + 1
+            length = len(f"<t:{row[1]}:t> {row[2]}".encode("utf-16-le")) // 2 + 2
             if batch and size + length > 1950:
                 break
             batch.append(row)
@@ -272,7 +281,7 @@ async def worker():
         rows = batch
         try:
             recipient = client.get_user(guild.owner_id) or await client.fetch_user(guild.owner_id)
-            await recipient.send("\n".join(f"<t:{ts}:t> {d}" for _, ts, d in rows))
+            await recipient.send("\n\n".join(f"<t:{ts}:t> {d}" for _, ts, d in rows))
         except discord.HTTPException:
             logging.warning("Owner DM unavailable. Events retained.")
             return
