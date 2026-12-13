@@ -13,6 +13,7 @@ log = logging.getLogger("tov4r.community")
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from verification_gate import access_role
+from cosmetics import STARTER_CREDITS, CATALOG
 
 L3_ID = 1575858038676521082
 L3_NEWS = 1581479288996372533
@@ -47,6 +48,55 @@ def poll_buttons(games, closed=False):
     return view
 
 
+MILESTONES = (
+    ("chat", 10, "💬 مول الهضرة"),
+    ("voice", 5, "🎙️ صوت العشران"),
+    ("days", 7, "📅 ديما حاضر"),
+    ("chat", 100, "🔥 نجم الشات"),
+    ("voice", 25, "🎧 نجم الفوكال"),
+)
+
+
+class ProfileShop(discord.ui.View):
+    def __init__(self, store, user_id):
+        super().__init__(timeout=180)
+        self.store = store
+        self.user_id = user_id
+        for item, (name, category, price, _) in CATALOG.items():
+            button = discord.ui.Button(label=f"{name} · {price}", custom_id=f"l3shop:{item}",
+                                       style=discord.ButtonStyle.primary, row=0 if category == "theme" else 1)
+            button.callback = self.purchase
+            self.add_item(button)
+
+    async def purchase(self, interaction):
+        if interaction.guild_id != L3_ID or interaction.user.id != self.user_id:
+            return await interaction.response.send_message("فتح /shop ديالك.", ephemeral=True)
+        item = interaction.data["custom_id"].split(":", 1)[1]
+        name, category, _, _ = CATALOG[item]
+        result = self.store.cosmetic_buy(L3_ID, self.user_id, item)
+        if result == "insufficient":
+            return await interaction.response.send_message("الرصيد ما كافيش.", ephemeral=True)
+        self.store.cosmetic_equip(L3_ID, self.user_id, category, item)
+        account = self.store.cosmetic_account(L3_ID, self.user_id)
+        await interaction.response.edit_message(embed=self.card(account, name), view=self)
+
+    def card(self, account, selected=None):
+        for button in self.children:
+            key = button.custom_id.split(":", 1)[1]
+            name, category, price, _ = CATALOG[key]
+            owned = key in account["items"]
+            button.label = f"لبس {name}" if owned else f"شري {name} · {price}"
+            button.disabled = account[category] == key
+            if button.disabled:
+                button.label = f"✓ {name}"
+        card = discord.Embed(title="🛍️ L3CHRAN SHOP", colour=0x875BFC,
+            description=f"🪙 **{account['credits']} Coins**\nالسطر الأول ألوان البروفايل، والثاني بادجات. زر الشراء كيخصم الثمن وكيجهّز الاختيار مباشرة. تبديل حاجة عندك مجاني.")
+        if selected:
+            card.add_field(name="تفعّل فالبروفايل", value=selected)
+        card.set_footer(text="أول مشاركة فالنهار +10 • كل نقطة شات +1 • كل نقطة فوكال +3 • سقف النشاط 50 فالنهار")
+        return card
+
+
 class L3Community(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -54,6 +104,8 @@ class L3Community(commands.Cog):
         self.lock = asyncio.Lock()
         self.store.run("CREATE TABLE IF NOT EXISTS l3_state (key TEXT PRIMARY KEY, value TEXT)")
         self.store.run("CREATE TABLE IF NOT EXISTS l3_activity (day TEXT, person INTEGER, kind TEXT, total INTEGER, last REAL, PRIMARY KEY(day,person,kind))")
+        self.store.run("""CREATE TABLE IF NOT EXISTS l3_rewards(
+            person INTEGER PRIMARY KEY, day TEXT, earned INTEGER, chat INTEGER, voice INTEGER, days INTEGER)""")
         self.tick.start()
 
     def cog_unload(self):
@@ -74,9 +126,36 @@ class L3Community(commands.Cog):
             return
         day = datetime.now(PARIS).date().isoformat()
         delay = 30 if kind == "chat" else 600
-        self.store.run("""INSERT INTO l3_activity VALUES(?,?,?,1,?)
-            ON CONFLICT(day,person,kind) DO UPDATE SET total=total+1,last=excluded.last
-            WHERE excluded.last-last>=?""", (day,member.id,kind,time.time(),delay))
+        self.credit(member.id, kind, day, time.time(), delay)
+
+    def credit(self, person, kind, day, now, delay):
+        db = self.store.db
+        with db:
+            accepted = db.execute("""INSERT INTO l3_activity VALUES(?,?,?,1,?)
+                ON CONFLICT(day,person,kind) DO UPDATE SET total=total+1,last=excluded.last
+                WHERE excluded.last-last>=?""", (day,person,kind,now,delay))
+            if not accepted.rowcount:
+                return
+            db.execute("INSERT OR IGNORE INTO l3_rewards VALUES(?, '', 0, 0, 0, 0)",(person,))
+            row = db.execute("SELECT * FROM l3_rewards WHERE person=?", (person,)).fetchone()
+            fresh = row["day"] != day
+            earned = 0 if fresh else row["earned"]
+            gain = min(50-earned, 3 if kind == "voice" else 1)
+            before = dict(row)
+            totals = dict(row)
+            totals[kind] += 1
+            totals["days"] += int(fresh)
+            bonus = sum(25 for field, goal, _ in MILESTONES if before[field] < goal <= totals[field])
+            db.execute("UPDATE l3_rewards SET day=?,earned=?,chat=?,voice=?,days=? WHERE person=?",
+                       (day,earned+gain,totals["chat"],totals["voice"],totals["days"],person))
+            db.execute("INSERT OR IGNORE INTO cosmetic_wallet(guild,user,credits) VALUES(?,?,?)",
+                       (L3_ID,person,STARTER_CREDITS))
+            db.execute("UPDATE cosmetic_wallet SET credits=credits+? WHERE guild=? AND user=?",
+                       (gain + bonus + (10 if fresh else 0), L3_ID,person))
+
+    def achievements(self, person):
+        totals = self.store.one("SELECT * FROM l3_rewards WHERE person=?", (person,)) or {}
+        return [label for field, goal, label in MILESTONES if totals.get(field,0) >= goal]
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
