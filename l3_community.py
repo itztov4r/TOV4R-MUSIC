@@ -732,7 +732,7 @@ class L3Community(commands.Cog):
         self.put(key, sent.jump_url)
         log.info("V4 announcement delivered %s",sent.jump_url)
 
-    async def publish_updates(self, guild):
+    async def publish_updates(self, guild, now):
         # Register member-facing changes here. Never relay raw logs or private reports.
         updates = (
             ("v56_rewards",1575858535391297566,"🏆 الموسم ديال العشران بدا!",
