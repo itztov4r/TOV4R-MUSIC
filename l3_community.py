@@ -22,6 +22,31 @@ VOICE_NAMES = {"🌍・Earth", "🤖・AI Voice"}
 DANGER = ("administrator", "manage_guild", "manage_channels", "manage_roles", "manage_webhooks", "ban_members", "kick_members")
 
 
+GAMES = ("Among Us", "CS2", "Minecraft", "Rocket League", "VALORANT")
+EVENTS_ID = 1581480751675867166
+
+
+def event_window(now):
+    day = now.date() + timedelta(days=(6 - now.weekday()) % 7)
+    start = datetime(day.year, day.month, day.day, 20, tzinfo=PARIS)
+    if now >= start + timedelta(hours=1):
+        start += timedelta(days=7)
+    return start, start - timedelta(hours=2)
+
+
+def choices_for(start):
+    offset = start.date().toordinal() // 7 % len(GAMES)
+    return [GAMES[(offset + i) % len(GAMES)] for i in range(3)]
+
+
+def poll_buttons(games, closed=False):
+    view = discord.ui.View(timeout=None)
+    for index, game in enumerate(games):
+        view.add_item(discord.ui.Button(label=game, style=discord.ButtonStyle.primary,
+                                       custom_id=f"l3_vote_{index}", disabled=closed))
+    return view
+
+
 class L3Community(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -114,10 +139,103 @@ class L3Community(commands.Cog):
         self.put("installed",True)
         log.info("L3 community setup complete")
 
+    @commands.Cog.listener()
+    async def on_interaction(self, interaction):
+        if interaction.guild_id != L3_ID or interaction.channel_id != EVENTS_ID:
+            return
+        custom = (interaction.data or {}).get("custom_id", "")
+        if not re.fullmatch(r"l3_vote_[012]", custom) or not interaction.message or interaction.user.bot:
+            return
+        poll = self.get("poll", {})
+        if interaction.message.id != poll.get("message") or time.time() >= poll["close"]:
+            await interaction.response.send_message("هاد التصويت تسدّ.", ephemeral=True)
+            return
+        choice = int(custom[-1])
+        poll["votes"][str(interaction.user.id)] = choice
+        self.put("poll", poll)
+        game = poll["games"][choice]
+        await interaction.response.send_message(f"تسجّل صوتك لـ **{game}** ✅ تقدر تبدّلو قبل ما يسد التصويت.", ephemeral=True)
+
+    async def game_headline(self, phase, fallback):
+        agent = self.bot.get_cog("AIAgent")
+        if agent and agent.key and time.time() >= self.get("ai_retry", 0):
+            try:
+                line = await agent.response_text({
+                    "model": agent.model, "store": False, "max_output_tokens": 90,
+                    "instructions": "Write just one funny, friendly news headline for a teen gaming group in Moroccan Darija, Arabic script. Joke about choosing games or getting the squad ready. No personal names, game names, numbers, links, insults, dates, mentions or invented claims.",
+                    "input": phase,
+                })
+                line = line.strip()
+                if 3 <= len(line) <= 100 and re.search(r"[\u0621-\u064a]", line) and not re.search(r"[@<>#\d]|https|\n", line):
+                    log.info("L3 AI news generated")
+                    return line
+            except Exception as error:
+                self.put("ai_retry", int(time.time()) + 21600)
+                log.warning("L3 AI news fallback %s", getattr(error, "code", type(error).__name__))
+        return fallback
+
+    async def weekly_event(self, guild, now):
+        start, close = event_window(now)
+        if now < start - timedelta(days=2, hours=2) or now >= start:
+            return
+        channel = guild.get_channel(EVENTS_ID)
+        if not channel or not public_access(self.bot, guild, channel):
+            return
+        stamp = int(start.timestamp())
+        poll = self.get("poll", {})
+        if poll.get("start") != stamp:
+            games = choices_for(start)
+            card = discord.Embed(title="🎮 شنو نلعبو هاد الأحد؟", colour=0x875BFC,
+                description=f"موعد اللعب <t:{stamp}:F>\nالتصويت كيسد <t:{int(close.timestamp())}:R>\n\nاختار لعبة من التحت. آخر اختيار ديالك هو اللي كيتحسب.")
+            card.set_footer(text="L3CHRAN • فالتعادل كنختارو أول لعبة من المتعادلين")
+            if now < close:
+                message = await channel.send(embed=card, view=poll_buttons(games), allowed_mentions=discord.AllowedMentions.none())
+                message_id = message.id
+                log.info("L3 poll posted %s", message_id)
+            else:
+                message_id = None
+            poll = {"start":stamp, "close":int(close.timestamp()), "message":message_id,
+                    "games":games, "votes":{}}
+            self.put("poll", poll)
+        if now < close:
+            if not poll.get("announced"):
+                news = guild.get_channel(L3_NEWS)
+                if news and public_access(self.bot, guild, news):
+                    title = await self.game_headline("The weekly game vote is open", "السكواد باقي ما تفاهمش على اللعبة 😂")
+                    link = f"https://discord.com/channels/{L3_ID}/{EVENTS_ID}/{poll['message']}"
+                    card = discord.Embed(title=title, description=" 🎮 ".join(poll["games"]) +
+                        f"\n\n[صوّت هنا]({link}) قبل <t:{poll['close']}:t>\nالتجمع <t:{stamp}:F>", colour=0x875BFC)
+                    card.set_author(name="L3CHRAN NEWS • تصويت الأسبوع")
+                    sent = await news.send(embed=card, allowed_mentions=discord.AllowedMentions.none())
+                    self.put("poll", {**self.get("poll"), "announced":True})
+                    log.info("L3 vote news posted %s", sent.id)
+            return
+        if not poll.get("winner"):
+            votes = list(poll["votes"].values())
+            scores = [votes.count(i) for i in range(3)]
+            winner = poll["games"][scores.index(max(scores))]
+            title = "🏆 نتيجة التصويت" if votes else "🎮 اختيار تلقائي • ما تسجّل حتى صوت"
+            results = "\n".join(f"{game} • {score}" for game, score in zip(poll["games"], scores))
+            card = discord.Embed(title=title, description=f"**{winner}** · <t:{stamp}:F>\n\n{results}", colour=0xFFBC42)
+            await channel.send(embed=card, allowed_mentions=discord.AllowedMentions.none())
+            poll.update(winner=winner, votes={})
+            self.put("poll", poll)
+            if poll["message"]:
+                try:
+                    await channel.get_partial_message(poll["message"]).edit(view=poll_buttons(poll["games"], True))
+                except discord.HTTPException:
+                    log.warning("L3 vote closed but buttons could not be disabled")
+        if now >= start - timedelta(minutes=15) and not poll.get("reminded"):
+            rooms = [c for c in guild.voice_channels if c.name == "🌍・Earth" and public_access(self.bot,guild,c)]
+            place = rooms[0].mention if rooms else "الفوكال العام"
+            await channel.send(f"⏰ **{poll['winner']}** غادي تبدا <t:{stamp}:R>! التجمع فـ {place} 🎧",
+                               allowed_mentions=discord.AllowedMentions.none())
+            self.put("poll", {**poll, "reminded": True})
+
     async def headline(self, chat, voice):
         agent = self.bot.get_cog("AIAgent")
         fallback = "العشران فالواجهة 🎙️" if voice else "الكلافيي خدام اليوم 😂"
-        if agent and agent.key:
+        if agent and agent.key and time.time() >= self.get('ai_retry',0):
             try:
                 line = await agent.response_text({"model":agent.model,"store":False,"max_output_tokens":100,
                     "instructions":"Write one short playful Moroccan Darija news headline in Arabic script for a teen gaming group. Only a light joke about chat or microphones. No people, invented events, numbers, links, insults or mentions.",
@@ -167,7 +285,7 @@ class L3Community(commands.Cog):
             self.put("week",week)
             self.store.run("DELETE FROM l3_activity WHERE day<?",(start,))
 
-    @tasks.loop(minutes=5)
+    @tasks.loop(minutes=1)
     async def tick(self):
         guild = self.bot.get_guild(L3_ID)
         if not guild or guild.unavailable:
@@ -175,7 +293,12 @@ class L3Community(commands.Cog):
         try:
             async with self.lock:
                 await self.setup_rooms(guild)
-                await self.digest(guild,datetime.now(PARIS))
+                now = datetime.now(PARIS)
+                try:
+                    await self.weekly_event(guild,now)
+                except Exception:
+                    log.exception("L3 event update failed")
+                await self.digest(guild,now)
         except Exception:
             log.exception("L3 community update failed")
 
