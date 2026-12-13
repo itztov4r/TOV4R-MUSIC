@@ -166,9 +166,11 @@ class BirthdayForm(discord.ui.Modal, title="🎂 تهنئة علنية فـ News
                 day = datetime.strptime(value+"/2000","%d/%m/%Y").strftime("%m-%d")
             except ValueError:
                 return await i.response.send_message("كتب تاريخ صحيح بحال 25/12 بلا العام.",ephemeral=True)
+            self.cog.store.run("DELETE FROM community_birthdays WHERE guild=? AND user=?",(L3_ID,i.user.id))
             self.cog.store.run("INSERT INTO l7_social(person,bday) VALUES(?,?) ON CONFLICT(person) DO UPDATE SET bday=excluded.bday",(i.user.id,day))
             msg = "تسجّل النهار والشهر. غادي نهنّيوك فـ News. للإلغاء صيفط نفس الخانة خاوية."
         else:
+            self.cog.store.run("DELETE FROM community_birthdays WHERE guild=? AND user=?",(L3_ID,i.user.id))
             self.cog.store.run("UPDATE l7_social SET bday=NULL WHERE person=?",(i.user.id,))
             msg = "تمسح تاريخ عيد الميلاد."
         await i.response.send_message(msg,ephemeral=True)
