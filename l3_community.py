@@ -171,8 +171,11 @@ class L3Community(commands.Cog):
                     return line
             except Exception as error:
                 self.put("ai_retry", int(time.time()) + 21600)
-                log.warning("L3 AI news fallback %s", getattr(error, "code", type(error).__name__))
-        return fallback
+                log.warning("L3 AI news fallback status=%s code=%s", getattr(error,"status",0), getattr(error, "code", type(error).__name__))
+        if "about to begin" in phase:
+            return fallback
+        headlines = ("السكواد باقي ما تفاهمش على اللعبة 😂", "اللي قال أي لعبة دابا عندو فرصة يختار 🎮", "صوّت قبل ما يختار ليك مول الميك 🎙️", "العشران فاجتماع طارئ على شنو نلعبو 😂")
+        return headlines[(datetime.now(PARIS).date().toordinal() // 7) % len(headlines)]
 
     async def weekly_event(self, guild, now):
         start, close = event_window(now)
@@ -198,6 +201,12 @@ class L3Community(commands.Cog):
                     "games":games, "votes":{}}
             self.put("poll", poll)
         if now < close:
+            if poll.get("announced") and self.get("previewed") != stamp and self.get("ai_retry",0):
+                self.put("previewed", stamp)
+                self.put("ai_retry", 0)
+                title = await self.game_headline("Game night is about to begin, a funny microphone joke", "العشران واجدين؟ 🎮")
+                if not self.get("ai_retry"):
+                    self.put("reminder_title", [stamp, title])
             if not poll.get("announced"):
                 news = guild.get_channel(L3_NEWS)
                 if news and public_access(self.bot, guild, news):
@@ -228,13 +237,16 @@ class L3Community(commands.Cog):
         if now >= start - timedelta(minutes=15) and not poll.get("reminded"):
             rooms = [c for c in guild.voice_channels if c.name == "🌍・Earth" and public_access(self.bot,guild,c)]
             place = rooms[0].mention if rooms else "الفوكال العام"
-            await channel.send(f"⏰ **{poll['winner']}** غادي تبدا <t:{stamp}:R>! التجمع فـ {place} 🎧",
+            preview = self.get("reminder_title", [])
+            intro = preview[1] + "\n" if preview and preview[0] == stamp else ""
+            await channel.send(intro + f"⏰ **{poll['winner']}** غادي تبدا <t:{stamp}:R>! التجمع فـ {place} 🎧",
                                allowed_mentions=discord.AllowedMentions.none())
             self.put("poll", {**poll, "reminded": True})
 
     async def headline(self, chat, voice):
         agent = self.bot.get_cog("AIAgent")
-        fallback = "العشران فالواجهة 🎙️" if voice else "الكلافيي خدام اليوم 😂"
+        lines = ("الميك طلب استراحة قهوة ☕", "من استوديو العشران مباشرة 🎙️", "شكون قال غير خمس دقايق؟ 😂") if voice else ("الكلافيي خدام اليوم 😂", "موجز الأخبار من قلب الشات 📰", "العشران حاضرين بالحروف ⌨️")
+        fallback = lines[(datetime.now(PARIS).date().toordinal()+chat+voice) % len(lines)]
         if agent and agent.key and time.time() >= self.get('ai_retry',0):
             try:
                 line = await agent.response_text({"model":agent.model,"store":False,"max_output_tokens":100,
