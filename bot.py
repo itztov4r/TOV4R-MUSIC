@@ -1053,6 +1053,8 @@ class Features(commands.Cog):
         badges=['🌱 '+t('member')]
         if lv>=5: badges.append('⭐ '+t('level')+' 5')
         if lv>=10: badges.append('🏆 '+t('level')+' 10')
+        if guild_id == 1575858038676521082:
+            badges.extend(self.bot.l3.achievements(member.id))
         if badge and badge[1]=='badge': badges.append(badge[3])
         e.add_field(name=t('badges'),value=' • '.join(badges))
         e.add_field(name=t('next_level'),value=f'`{"█"*filled+"░"*(10-filled)}`\n{progress:,} / {goal-start:,} XP • {goal-points:,} {t("remaining")}',inline=False)
@@ -1064,6 +1066,11 @@ class Features(commands.Cog):
     async def shop(self,i:discord.Interaction):
         account=self.bot.store.cosmetic_account(i.guild_id,i.user.id)
         t=lambda k,**v:tr(self.bot,i.guild_id,k,**v)
+        if i.guild_id == 1575858038676521082:
+            from l3_community import ProfileShop
+            view = ProfileShop(self.bot.store, i.user.id)
+            await i.response.send_message(embed=view.card(account), view=view, ephemeral=True)
+            return
         e=embed('TOV4R • '+t('shop'),t('shop_desc',credits=account['credits'],starter=STARTER_CREDITS))
         for key,(name,category,price,_) in CATALOG.items():
             e.add_field(name=name+' • '+t(category),value=t('owned') if key in account['items'] else f'{price} credits • /cosmetic_buy',inline=True)
@@ -1073,6 +1080,15 @@ class Features(commands.Cog):
     @app_commands.command(description='View your private cosmetic credit balance')
     async def wallet(self,i:discord.Interaction):
         account=self.bot.store.cosmetic_account(i.guild_id,i.user.id)
+        if i.guild_id == 1575858038676521082:
+            from l3_community import MILESTONES
+            stats = self.bot.store.one("SELECT * FROM l3_rewards WHERE person=?", (i.user.id,)) or {}
+            card = embed("🪙 L3CHRAN • المحفظة", f"الرصيد **{account['credits']} Coins** · /shop")
+            for kind, goal, label in MILESTONES:
+                progress = min(stats.get(kind, 0), goal)
+                card.add_field(name=label, value=f"{progress}/{goal} " + ("✅" if progress == goal else "· +25 🪙"))
+            card.set_footer(text="الشات كل 30 ثانية • دخول الفوكال كل 10 دقايق • الأيام كتتحسب بالمشاركة")
+            return await i.response.send_message(embed=card, ephemeral=True)
         await reply(i,tr(self.bot,i.guild_id,'wallet',credits=account['credits']))
 
     @app_commands.guild_only()
