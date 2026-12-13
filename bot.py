@@ -459,40 +459,7 @@ def news_card(guild, counts=None):
     return card
 
 
-async def prepare_news(guild):
-    channels = guild.channels
-    if any(c.name == NEWS_NAME for c in channels):
-        logging.warning("NEWS existing channel, skipping creation")
-        return
-    categories = [c for c in guild.categories if c.name == "📌・INFORMATION"]
-    if len(categories) != 1:
-        logging.warning("NEWS category unavailable")
-        return
-    category = categories[0]
-    perms = category.permissions_for(guild.me)
-    print("NEWS capability", perms.manage_channels, perms.manage_roles, perms.send_messages, perms.embed_links, flush=True)
-    if not perms.manage_channels:
-        return
-    options = {}
-    if perms.manage_roles:
-        overwrites = category.overwrites
-        for role in (guild.default_role, audience(guild)):
-            entry = category.overwrites_for(role)
-            entry.send_messages = False
-            entry.create_public_threads = False
-            entry.create_private_threads = False
-            entry.send_messages_in_threads = False
-            overwrites[role] = entry
-        own = category.overwrites_for(guild.me)
-        own.update(view_channel=True, send_messages=True, embed_links=True)
-        overwrites[guild.me] = own
-        options["overwrites"] = overwrites
-    channel = await guild.create_text_channel(NEWS_NAME, category=category, topic="نشرات العشران بالدارجة • حصيلة الشات والفوكال العام", reason="L3CHRAN NEWS launch", **options)
-    print("NEWS channel", channel.id, flush=True)
-    client.news_id = channel.id
-    if news_ready(channel):
-        await channel.send(embed=news_card(guild))
-        print("NEWS launch delivered", flush=True)
+NEWS_CHANNEL_ID = 1581479288996372533
 
 
 def news_ready(channel):
@@ -511,13 +478,14 @@ async def community_news():
         return
     try:
         if community_news.current_loop == 0:
-            await prepare_news(guild)
+            if news_ready(guild.get_channel(NEWS_CHANNEL_ID)):
+                print("NEWS ready", flush=True)
             return
         counts = news_counts.copy()
         news_counts.update(chat=0, voice=0)
         if counts["chat"] < 10 and counts["voice"] < 5:
             return
-        channel = guild.get_channel(getattr(client, "news_id", 0))
+        channel = guild.get_channel(NEWS_CHANNEL_ID)
         if news_ready(channel):
             await channel.send(embed=news_card(guild, counts))
     except discord.HTTPException as error:
