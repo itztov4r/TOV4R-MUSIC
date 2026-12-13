@@ -376,6 +376,33 @@ class L3Community(commands.Cog):
             self.put("week",week)
             self.store.run("DELETE FROM l3_activity WHERE day<?",(start,))
 
+    async def announce_v4(self, guild):
+        key = "announcement_v4_dec2026"
+        if self.get(key):
+            return
+        rooms = [c for c in guild.text_channels if c.name == "📢・announcements" and public_access(self.bot, guild, c)]
+        if len(rooms) != 1:
+            log.warning("V4 announcement channel ambiguous")
+            return
+        room = rooms[0]
+        card = discord.Embed(title="🔥 L3CHRAN V4 وصلات!", colour=0x875BFC,
+            description="العشران، دابا الهضرة فالشات والدخول للفوكال كيربّحوكم **Coins** باش تزيّنو البروفايل ديالكم. شكون فيكم غادي يجمع الإنجازات الخمسة اللول؟ 👀")
+        card.add_field(name="🪙 كيفاش تربح Coins؟", inline=False, value=
+            "**+10** مع أول مشاركة محسوبة كل نهار\n**+1** على ميساج فالشات العام كل 30 ثانية\n**+3** على الدخول للفوكال العام كل 10 دقايق\n"
+            "السقف ديال الشات والفوكال مجموعين **50 Coin فالنهار**. بونيس النهار والإنجازات كيتزادو فوقها.")
+        card.add_field(name="🏆 كل إنجاز جديد كيربّحك 25 Coin", inline=False, value=
+            "💬 **مول الهضرة** • 10 نقط فالشات\n🔥 **نجم الشات** • 100 نقطة فالشات\n"
+            "🎙️ **صوت العشران** • 5 دخولات محسوبة للفوكال\n🎧 **نجم الفوكال** • 25 دخلة محسوبة\n📅 **ديما حاضر** • شارك فـ7 أيام مختلفة")
+        card.add_field(name="🛍️ فين تصرف الرصيد؟", inline=False, value=
+            "`/shop` اختار لون ولا بادج للبروفايل بالأزرار\n`/wallet` شوف الرصيد وشحال بقالك للإنجاز الجاي\n`/profile` شوف الإنجازات ديالك")
+        card.add_field(name="🛡️ Anti-Scam", inline=False, value="فعّلنا الحماية من بعض روابط Discord المزوّرة وعروض Nitro المشبوهة. إلا شكّيتي فشي رابط، بلّغ الإدارة قبل ما تفتحو.")
+        card.set_footer(text="L3CHRAN • المكافآت كتتحسب بوحدها من نهار تفعّلات V4")
+        if not self.store.run("INSERT OR IGNORE INTO l3_state VALUES(?,?)",(key,json.dumps("sending"))).rowcount:
+            return
+        sent = await room.send(embed=card, allowed_mentions=discord.AllowedMentions.none())
+        self.put(key, sent.jump_url)
+        log.info("V4 announcement delivered %s",sent.jump_url)
+
     @tasks.loop(minutes=1)
     async def tick(self):
         guild = self.bot.get_guild(L3_ID)
@@ -384,6 +411,7 @@ class L3Community(commands.Cog):
         try:
             async with self.lock:
                 await self.setup_rooms(guild)
+                await self.announce_v4(guild)
                 now = datetime.now(PARIS)
                 try:
                     await self.weekly_event(guild,now)
