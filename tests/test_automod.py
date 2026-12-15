@@ -98,26 +98,26 @@ class AutoModTest(unittest.TestCase):
         s=Store(":memory:")
         a=make_automod()
         m=SimpleNamespace(guild=SimpleNamespace(id=1),author=SimpleNamespace(id=2),content="",raw_mentions=[],raw_role_mentions=[],mention_everyone=False)
-        for t in range(7):
+        for t in range(5):
             m.content=str(t)
             m.id=t
             self.assertIsNone(a.reason(m,s.config(1),now=t/2))
-        m.content="7"
-        m.id=7
-        self.assertEqual(a.reason(m,s.config(1),now=3.5),"Message flood")
+        m.content="5"
+        m.id=5
+        self.assertEqual(a.reason(m,s.config(1),now=2.5),"Message flood")
         s.db.close()
 
     def test_flood_and_repetition(self):
         s=Store(":memory:")
         a=make_automod()
         m=SimpleNamespace(guild=SimpleNamespace(id=1),author=SimpleNamespace(id=2),content="Repeated long message",raw_mentions=[],raw_role_mentions=[],mention_everyone=False)
-        for t in range(3):
+        for t in range(2):
             m.id=t
             self.assertIsNone(a.reason(m,s.config(1),now=t))
-        self.assertIsNone(a.reason(m,s.config(1),now=2.5)) # duplicate event
-        m.id=3
-        self.assertEqual(a.reason(m,s.config(1),now=3),"Repeated messages")
-        self.assertIsNone(a.reason(m,s.config(1),edited=True,now=4))
+        self.assertIsNone(a.reason(m,s.config(1),now=1.5)) # duplicate event
+        m.id=2
+        self.assertEqual(a.reason(m,s.config(1),now=2),"Repeated messages")
+        self.assertIsNone(a.reason(m,s.config(1),edited=True,now=3))
         self.assertEqual({c.name for c in AutoModCommands.__cog_app_commands__},{"mod_history","mod_dismiss","blacklist_add","blacklist_remove","blacklist_list"})
         s.db.close()
 
@@ -129,7 +129,7 @@ class AutoModTest(unittest.TestCase):
         self.assertEqual(incident(s,1,2,3,102,"Message flood",105)[1],2)
         self.assertEqual(incident(s,1,2,3,103,"Message flood",110)[1],3)
         self.assertEqual(policy_count(s,1,2,cfg,110),3)
-        self.assertIsNone(incident(s,1,2,3,104,"Mass mentions",130))
+        self.assertIsNone(incident(s,1,2,3,104,"Blocked word",130))
         s.db.close()
 
     def test_short_repeat_and_expiry(self):
@@ -140,11 +140,10 @@ class AutoModTest(unittest.TestCase):
         for t in (0,10,20,30):
             m.id=t
             self.assertIsNone(a.reason(m,cfg,now=t))
-        for t in (31,32):
-            m.id=t
-            self.assertIsNone(a.reason(m,cfg,now=t))
-        m.id=33
-        self.assertEqual(a.reason(m,cfg,now=33),"Repeated messages")
+        m.id=31
+        self.assertIsNone(a.reason(m,cfg,now=31))
+        m.id=32
+        self.assertEqual(a.reason(m,cfg,now=32),"Repeated messages")
         m.guild.id=2
         self.assertIsNone(a.reason(m,cfg,now=34))
         s.db.close()
@@ -248,3 +247,33 @@ class BlacklistTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(blacklist_get(s,1,2)["warnings"],2)
         member.send.assert_awaited_once()
         self.assertEqual(s.all("SELECT * FROM automod_incidents"),[])
+
+class StricterSpamTest(unittest.TestCase):
+    def test_normalization_and_normal_chat(self):
+        s=Store(":memory:")
+        self.addCleanup(s.db.close)
+        cfg=s.config(1)
+        a=make_automod()
+        m=SimpleNamespace(guild=SimpleNamespace(id=1),author=SimpleNamespace(id=2),content="",raw_mentions=[],raw_role_mentions=[],mention_everyone=False,id=0)
+        for t,body in enumerate(("hello","how are you","good thanks","see you later")):
+            m.id=t
+            m.content=body
+            self.assertIsNone(a.reason(m,cfg,now=t))
+        for t,body in enumerate(("SPAM","ｓｐａｍ","sp\u200bam"),start=20):
+            m.id=t
+            m.content=body
+            actual=a.reason(m,cfg,now=t)
+            self.assertEqual(actual,"Repeated messages" if t==22 else None)
+
+    def test_mention_spam_cooldown_and_raid_limits(self):
+        from automod import RaidWatch
+        s=Store(":memory:")
+        self.addCleanup(s.db.close)
+        self.assertEqual(incident(s,1,2,3,100,"Mass mentions",100)[1],1)
+        self.assertIsNone(incident(s,1,2,3,101,"Mass mentions",104.9))
+        self.assertEqual(incident(s,1,2,3,102,"Mass mentions",105)[1],2)
+        r=RaidWatch()
+        r.watch[2]=(1,120)
+        for t in range(3):
+            self.assertFalse(r.spam(2,1,t,"repeat",t))
+        self.assertTrue(r.spam(2,1,3,"repeat",3))

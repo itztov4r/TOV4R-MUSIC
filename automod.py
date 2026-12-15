@@ -18,12 +18,15 @@ RETENTION=30*WINDOW
 PING_WINDOW=60
 PING_LIMIT=6
 MENTION_LIMIT=12
-FLOOD_LIMIT=8
-REPEAT_LIMIT=4
+FLOOD_LIMIT=6
+REPEAT_LIMIT=3
 SPAM_WINDOW=8
+# Keep the more consequential immediate raid-ban policy at its existing thresholds.
+RAID_FLOOD_LIMIT=8
+RAID_REPEAT_LIMIT=4
 SPAM_WARN_COOLDOWN=5
 OTHER_WARN_COOLDOWN=30
-SPAM_REASONS=('Message flood','Repeated messages')
+SPAM_REASONS=('Message flood','Repeated messages','Mass mentions')
 INVITE=re.compile(r"(?:discord\.gg/|discord(?:app)?\.com/invite/)",re.I)
 LINK=re.compile(r"(?:https?://|www\.)\S+",re.I)
 
@@ -75,7 +78,7 @@ def escalation(count):
     return 5 if count>=5 else 1 if count>=3 else 0
 
 def incident(store,guild,user,channel,message,reason,now):
-    """Count ongoing flood/repetition faster; keep other filters at 30 seconds."""
+    """Count ongoing flood, repetition and mention spam faster; other filters stay at 30 seconds."""
     cooldown=SPAM_WARN_COOLDOWN if reason in SPAM_REASONS else OTHER_WARN_COOLDOWN
     with store.db:
         if store.db.execute("SELECT 1 FROM automod_incidents WHERE guild=? AND message=?",(guild,message)).fetchone(): return None
@@ -172,7 +175,7 @@ class RaidWatch:
         current = self.watch.get(user)
         if not current or current[0] != joined or now > current[1]:
             return False
-        q = self.messages.setdefault(user, deque(maxlen=FLOOD_LIMIT))
+        q = self.messages.setdefault(user, deque(maxlen=RAID_FLOOD_LIMIT))
         while q and now-q[0][0] > SPAM_WINDOW:
             q.popleft()
         if any(m == mid for _, m, _ in q):
@@ -180,7 +183,7 @@ class RaidWatch:
         normalized = " ".join(content.casefold().split())
         fp = hash(normalized) if len(normalized) >= 3 else None
         q.append((now, mid, fp))
-        return len(q) >= FLOOD_LIMIT or (fp is not None and sum(x == fp for _, _, x in q) >= REPEAT_LIMIT)
+        return len(q) >= RAID_FLOOD_LIMIT or (fp is not None and sum(x == fp for _, _, x in q) >= RAID_REPEAT_LIMIT)
 
 
 class AutoMod:
@@ -248,7 +251,9 @@ class AutoMod:
         if reason or edited or not cfg["antispam"]: return reason
         q=self.samples[key]
         # Compare in memory only, using process-local hashes; no stored content.
-        normalized=" ".join(message.content.casefold().split())
+        normalized=unicodedata.normalize("NFKC",message.content).casefold()
+        normalized=re.sub(r"[\u200b\u200e\u200f\ufeff]","",normalized)
+        normalized=" ".join(normalized.split())
         fingerprint=hash(normalized) if len(normalized)>=3 else None
         while q and now-q[0][0]>SPAM_WINDOW: q.popleft()
         if any(mid==message.id for _,mid,_ in q): return None
