@@ -2,6 +2,7 @@
 import re
 import time
 import unicodedata
+from datetime import timedelta
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -139,11 +140,52 @@ async def notify_warning_removed(bot,guild,user_id,count,case_id=None,recipient=
     except discord.HTTPException:
         return False
 
+def account_age_hours(member,now=None):
+    now=discord.utils.utcnow() if now is None else now
+    return max(0,(now-member.created_at).total_seconds()/3600)
+
+def quarantine_matches(member,row,now=None):
+    now=time.time() if now is None else now
+    until=member.timed_out_until
+    return bool(row and row["expires"]>now and until and abs(until.timestamp()-row["expires"])<1)
+
+def quarantine_allowed(guild,member):
+    return bool(guild.me and not member.bot and member.id!=guild.owner_id
+        and not member.guild_permissions.administrator and guild.me.guild_permissions.moderate_members
+        and guild.me.top_role>member.top_role)
+
 def owner(i): return i.guild is not None and i.user.id==i.guild.owner_id
 
 class SecurityPlus(commands.Cog):
     security=app_commands.Group(name="security",description="Owner security dashboard and recovery tools",guild_only=True)
     def __init__(self,bot): self.bot=bot
+
+    @commands.Cog.listener()
+    async def on_member_join(self,member):
+        guild=member.guild
+        if member.bot or member.id==guild.owner_id: return
+        cfg=self.bot.store.config(guild.id)
+        if not cfg["security_enabled"] or not cfg["anti_alt"]: return
+        age=account_age_hours(member)
+        if age>=cfg["alt_age_hours"]: return
+        # A recently created account is not proof of an alternate account.
+        key=(guild.id,"recent_account",member.id)
+        now=time.monotonic()
+        if now-self.bot.security.alerted.get(key,float("-inf"))<60: return
+        self.bot.security.alerted[key]=now
+        await self.bot.security_alert(guild,"Recent account",f"Member ID {member.id} • account age {age:.1f} hours. Manual review only; account age alone is not evidence of an alt.")
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self,member,before,after):
+        guild=member.guild
+        if member.bot or member.id==guild.owner_id: return
+        cfg=self.bot.store.config(guild.id)
+        if not cfg["security_enabled"] or not cfg["anti_voice_spam"]: return
+        old=before.channel.id if before.channel else None
+        new=after.channel.id if after.channel else None
+        if self.bot.security.observe_voice(guild.id,member.id,old,new):
+            await self.bot.security_alert(guild,"Possible voice spam",f"Member ID {member.id} • repeated voice connects/disconnects. Check connection problems before sanctioning.")
+
     @security.command(name="panel",description="Show security settings privately")
     async def panel(self,i:discord.Interaction):
         if not owner(i): return await answer(i,"Server owner only.")
@@ -152,15 +194,18 @@ class SecurityPlus(commands.Cog):
         rows=self.bot.store.one("SELECT COUNT(*) AS n FROM security_reports WHERE guild=? AND closed=0",(i.guild_id,))
         lock=self.bot.store.one("SELECT expires FROM security_locks WHERE guild=? AND expires>?",(i.guild_id,now))
         e=discord.Embed(title="TOV4R • Security dashboard",description=f"Profile: **{cfg['security_profile']}**\nMonitoring: {cfg['security_enabled']}\nLockdown: "+(f"<t:{int(lock['expires'])}:R>" if lock else "off"),color=0xef3340)
-        for k in ("antispam","anti_ghost","anti_media","anti_scam","anti_insults","raid_chat_lock","anti_nuke_enforce","ban_after_3"):
+        for k in ("antispam","anti_ghost","anti_media","anti_scam","anti_insults","raid_chat_lock","anti_nuke_enforce","ban_after_3","anti_alt","anti_voice_spam"):
             e.add_field(name=k,value="ON" if cfg[k] else "OFF")
         e.add_field(name="Open reports",value=str(rows["n"]))
+        e.add_field(name="Recent account threshold",value=f"{cfg['alt_age_hours']} hours")
+        quarantines=self.bot.store.one("SELECT COUNT(*) AS n FROM security_quarantine WHERE guild=? AND expires>?",(i.guild_id,now))
+        e.add_field(name="Active quarantine records",value=str(quarantines["n"]))
         await answer(i,"Use /security configure to change options.",embed=e)
     @security.command(name="configure",description="Choose profile and individual protections")
     @app_commands.choices(profile=[app_commands.Choice(name=p,value=p) for p in PROFILES])
-    async def configure(self,i:discord.Interaction,profile:app_commands.Choice[str]|None=None,ghost:bool|None=None,media:bool|None=None,scam:bool|None=None,insults:bool|None=None,raid_lock:bool|None=None):
+    async def configure(self,i:discord.Interaction,profile:app_commands.Choice[str]|None=None,ghost:bool|None=None,media:bool|None=None,scam:bool|None=None,insults:bool|None=None,raid_lock:bool|None=None,alt:bool|None=None,alt_hours:app_commands.Range[int,1,168]|None=None,voice_spam:bool|None=None):
         if not owner(i): return await answer(i,"Server owner only.")
-        changes={k:v for k,v in (("security_profile",profile.value if profile else None),("anti_ghost",ghost),("anti_media",media),("anti_scam",scam),("anti_insults",insults),("raid_chat_lock",raid_lock)) if v is not None}
+        changes={k:v for k,v in (("security_profile",profile.value if profile else None),("anti_ghost",ghost),("anti_media",media),("anti_scam",scam),("anti_insults",insults),("raid_chat_lock",raid_lock),("anti_alt",alt),("alt_age_hours",alt_hours),("anti_voice_spam",voice_spam)) if v is not None}
         self.bot.store.update(i.guild_id,changes)
         await answer(i,"Saved. /security panel shows current settings. Monitoring must already be enabled.")
     @security.command(name="lockdown",description="Temporarily restrict public chat without changing permissions")
@@ -186,6 +231,59 @@ class SecurityPlus(commands.Cog):
         delivered=await notify_warning_removed(self.bot,i.guild,member.id,n,recipient=member)
         status="Member notified privately." if delivered else "Warnings removed, but private notification unavailable."
         await answer(i,f"Dismissed {n} automatic cases. {status} Use /untimeout or /unban separately if needed.")
+    @security.command(name="quarantine",description="Owner: temporarily restrict a member using a Discord timeout")
+    async def quarantine(self,i:discord.Interaction,member:discord.Member,minutes:app_commands.Range[int,1,10080],reason:app_commands.Range[str,1,300],confirm:bool=False):
+        if not owner(i): return await answer(i,"Server owner only.")
+        if not reason.strip(): return await answer(i,"A moderation reason is required.")
+        if not confirm: return await answer(i,f"Preview: restrict chat and voice participation for {minutes} minutes. No role changes or warning strikes. Set confirm:True to apply.")
+        await i.response.defer(ephemeral=True)
+        async with self.bot.locks[("automod",i.guild_id,member.id)]:
+            try:
+                live=await i.guild.fetch_member(member.id)
+                if not quarantine_allowed(i.guild,live): return await answer(i,"Cannot quarantine this member: permissions, role hierarchy, owner, bot or Administrator.")
+                if live.is_timed_out(): return await answer(i,"Member already has a timeout. Existing sanction left unchanged.")
+                until=discord.utils.utcnow()+timedelta(minutes=minutes)
+                await live.timeout(until,reason=f"TOV4R quarantine: {reason}")
+                self.bot.store.run("INSERT OR REPLACE INTO security_quarantine VALUES(?,?,?,?,?)",(i.guild_id,live.id,until.timestamp(),i.user.id,reason))
+            except discord.HTTPException:
+                return await answer(i,"Quarantine failed; no record created.")
+        self.bot.store.event(i.guild_id,"Security quarantine",f"Member ID {member.id} • expires {int(until.timestamp())}")
+        try:
+            await live.send(f"TOV4R • {i.guild.name}: temporary quarantine until <t:{int(until.timestamp())}:F>. Reason: {reason}. Contact the server owner to appeal.",allowed_mentions=discord.AllowedMentions.none())
+            status="Member notified privately."
+        except discord.HTTPException: status="Private notification unavailable."
+        await answer(i,f"Quarantine applied until <t:{int(until.timestamp())}:F>. {status}")
+
+    @security.command(name="quarantine_release",description="Owner: release a quarantine without clearing unrelated timeouts")
+    async def quarantine_release(self,i:discord.Interaction,member:discord.Member):
+        if not owner(i): return await answer(i,"Server owner only.")
+        await i.response.defer(ephemeral=True)
+        async with self.bot.locks[("automod",i.guild_id,member.id)]:
+            row=self.bot.store.one("SELECT * FROM security_quarantine WHERE guild=? AND user=?",(i.guild_id,member.id))
+            if not row: return await answer(i,"No quarantine record.")
+            try:
+                live=await i.guild.fetch_member(member.id)
+                if not quarantine_matches(live,row):
+                    self.bot.store.run("DELETE FROM security_quarantine WHERE guild=? AND user=?",(i.guild_id,member.id))
+                    return await answer(i,"Quarantine expired or timeout changed. Other sanctions left unchanged.")
+                if not quarantine_allowed(i.guild,live): return await answer(i,"Cannot release with current permissions.")
+                await live.timeout(None,reason="TOV4R quarantine released by owner")
+            except discord.HTTPException:
+                return await answer(i,"Release failed; existing record retained.")
+            self.bot.store.run("DELETE FROM security_quarantine WHERE guild=? AND user=?",(i.guild_id,member.id))
+        self.bot.store.event(i.guild_id,"Security quarantine released",f"Member ID {member.id}")
+        try:
+            await live.send(f"✅ TOV4R • {i.guild.name}: your temporary quarantine has been removed.",allowed_mentions=discord.AllowedMentions.none())
+            status="Member notified privately."
+        except discord.HTTPException: status="Private notification unavailable."
+        await answer(i,"Quarantine released. "+status)
+
+    @security.command(name="quarantine_list",description="Owner: list current quarantine records")
+    async def quarantine_list(self,i:discord.Interaction):
+        if not owner(i): return await answer(i,"Server owner only.")
+        rows=self.bot.store.all("SELECT user,expires FROM security_quarantine WHERE guild=? AND expires>? ORDER BY expires LIMIT 20",(i.guild_id,time.time()))
+        await answer(i,"\n".join(f"{r['user']} • <t:{int(r['expires'])}:R>" for r in rows) or "No active quarantine records.")
+
     @security.command(name="reports",description="Review private member reports")
     async def reports(self,i:discord.Interaction,report_id:int|None=None,close:bool=False):
         if not owner(i): return await answer(i,"Server owner only.")

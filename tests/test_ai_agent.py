@@ -20,7 +20,13 @@ class TestAIPlan(unittest.TestCase):
         from unittest.mock import patch
         from ai_agent import AIAgent
         with patch.dict("os.environ", {"OPENAI_API_KEY": "test", "TOV4R_AI_GUILD_ID": "123", "TOV4R_AI_ALL_GUILDS": "1"}, clear=True):
-            cog = AIAgent(NS())
+            from store import Store
+            store=Store(':memory:')
+            self.addCleanup(store.db.close)
+            store.update(123,{'ai_enabled':True})
+            store.update(456,{'ai_enabled':True})
+            cog = AIAgent(NS(store=store))
+            self.assertFalse(cog.authorized(NS(guild=NS(id=789, owner_id=1), user=NS(id=1))))
             for gid in (123, 456):
                 self.assertTrue(cog.authorized(NS(guild=NS(id=gid, owner_id=1), user=NS(id=1))))
                 self.assertFalse(cog.authorized(NS(guild=NS(id=gid, owner_id=1), user=NS(id=2))))

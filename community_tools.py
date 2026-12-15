@@ -4,7 +4,7 @@ import time
 from store import level, validate_config
 from cosmetics import CATALOG
 
-RESTORE_FIELDS = ("levels","voice_xp","antispam","anti_invites","security_enabled","xp_cooldown","welcome_text","blocked_words","language","goodbye_enabled","anti_links","automod_progressive","security_profile","anti_ghost","anti_media","anti_scam","anti_insults","raid_chat_lock")
+RESTORE_FIELDS = ("levels","voice_xp","antispam","anti_invites","security_enabled","xp_cooldown","welcome_text","blocked_words","language","goodbye_enabled","anti_links","automod_progressive","security_profile","anti_ghost","anti_media","anti_scam","anti_insults","raid_chat_lock","anti_alt","alt_age_hours","anti_voice_spam")
 
 def eligible(store, member, requirements):
     if member is None or member.bot: return False

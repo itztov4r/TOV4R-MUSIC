@@ -66,3 +66,33 @@ class WarningNoticeTest(unittest.IsolatedAsyncioTestCase):
         bot=SimpleNamespace(store=s,fetch_user=AsyncMock(return_value=user))
         self.assertFalse(await notify_warning_removed(bot,guild,2,2))
         bot.fetch_user.assert_awaited_once_with(2)
+
+class SecurityV4Test(unittest.TestCase):
+    def test_account_age_and_config(self):
+        from datetime import timedelta
+        from security_plus import account_age_hours
+        import discord
+        now=discord.utils.utcnow()
+        self.assertAlmostEqual(account_age_hours(SimpleNamespace(created_at=now-timedelta(hours=48)),now),48)
+        s=Store(":memory:")
+        self.addCleanup(s.db.close)
+        self.assertEqual(s.config(1)["alt_age_hours"],72)
+        with self.assertRaises(ValueError): s.update(1,{"alt_age_hours":0})
+        s.update(1,{"alt_age_hours":24})
+        self.assertEqual(s.config(2)["alt_age_hours"],72)
+
+    def test_quarantine_only_matches_its_own_timeout(self):
+        from datetime import timedelta
+        from security_plus import quarantine_matches,quarantine_allowed
+        import discord
+        now=discord.utils.utcnow()
+        until=now+timedelta(minutes=5)
+        member=SimpleNamespace(id=2,bot=False,guild_permissions=discord.Permissions.none(),top_role=1,timed_out_until=until)
+        guild=SimpleNamespace(owner_id=99,me=SimpleNamespace(top_role=5,guild_permissions=discord.Permissions(moderate_members=True)))
+        row={"expires":until.timestamp()}
+        self.assertTrue(quarantine_allowed(guild,member))
+        self.assertTrue(quarantine_matches(member,row,now.timestamp()))
+        member.timed_out_until=until+timedelta(minutes=1)
+        self.assertFalse(quarantine_matches(member,row,now.timestamp()))
+        member.guild_permissions=discord.Permissions(administrator=True)
+        self.assertFalse(quarantine_allowed(guild,member))

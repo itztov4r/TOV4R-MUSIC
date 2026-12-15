@@ -653,6 +653,7 @@ class Community(commands.Bot):
                 await asyncio.sleep(0)
         self.automod.prune(now)
         self.store.run('DELETE FROM security_locks WHERE expires<=?',(time.time(),))
+        self.store.run('DELETE FROM security_quarantine WHERE expires<=?',(time.time(),))
         self.store.run('DELETE FROM security_reports WHERE created<=?',(time.time()-30*86400,))
         self.store.run('DELETE FROM automod_incidents WHERE at<=?',(time.time()-RETENTION,))
         for key in list(self.spam):

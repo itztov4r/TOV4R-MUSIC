@@ -48,3 +48,17 @@ class SecurityTest(unittest.TestCase):
         self.assertTrue(m.paused(1,104))
         self.assertFalse(m.paused(2,104))
         self.assertFalse(m.paused(1,224))
+
+class VoiceSpamTest(unittest.TestCase):
+    def test_voice_join_leave_only_and_guild_isolation(self):
+        m=SecurityMonitor()
+        self.assertFalse(m.observe_voice(1,2,10,20,now=0))
+        self.assertFalse(m.observe_voice(1,2,10,10,now=1))
+        for i in range(6):
+            before,after=(None,10) if i%2==0 else (10,None)
+            self.assertEqual(m.observe_voice(1,2,before,after,now=i+2),i==5)
+        self.assertFalse(m.observe_voice(2,2,None,10,now=8))
+        self.assertFalse(m.observe_voice(1,2,None,10,now=8))
+        m.prune(now=100)
+        self.assertFalse(m.voice_events)
+        self.assertFalse(m.voice_alerted)

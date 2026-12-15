@@ -9,7 +9,7 @@ from cosmetics import CATALOG, STARTER_CREDITS
 DEFAULTS = dict(voice_creator=0, voice_category=0, welcome_channel=0, logs_channel=0,
                 ticket_category=0, support_role=0, autorole=0, server_type='community', levels=True,
                 antispam=True, anti_invites=False, welcome_text='Mer7ba {mention} f {server}! 🎉',
-                blocked_words='', xp_cooldown=60, voice_xp=False, security_enabled=False, anti_nuke_enforce=False, security_channel=0, language='en', welcome_theme='ruby', community_channel=0, goodbye_enabled=True, anti_links=False, automod_progressive=False, ban_after_3=False, automod_ban_start=0, voice_rooms_enabled=True, voice_panel_enabled=True, tickets_enabled=True, ai_enabled=False, voice_welcome_channel=0, voice_welcome_redirect=False, security_profile='normal', anti_ghost=True, anti_media=True, anti_scam=True, anti_insults=False, raid_chat_lock=False)
+                blocked_words='', xp_cooldown=60, voice_xp=False, security_enabled=False, anti_nuke_enforce=False, security_channel=0, language='en', welcome_theme='ruby', community_channel=0, goodbye_enabled=True, anti_links=False, automod_progressive=False, ban_after_3=False, automod_ban_start=0, voice_rooms_enabled=True, voice_panel_enabled=True, tickets_enabled=True, ai_enabled=False, voice_welcome_channel=0, voice_welcome_redirect=False, security_profile='normal', anti_ghost=True, anti_media=True, anti_scam=True, anti_insults=False, raid_chat_lock=False, anti_alt=True, alt_age_hours=72, anti_voice_spam=True)
 
 def level(xp):
     return math.isqrt(max(0, xp) // 100)
@@ -27,6 +27,7 @@ def validate_config(changes):
             except (ValueError, TypeError): raise ValueError(k + ': integer required')
             if not 0 <= v <= 9223372036854775807: raise ValueError(k + ': invalid integer range')
             if k == 'xp_cooldown' and not 15 <= v <= 3600: raise ValueError('Cooldown: 15–3600 seconds')
+            if k == 'alt_age_hours' and not 1 <= v <= 168: raise ValueError('Account age: 1–168 hours')
         else:
             if not isinstance(v, str) or len(v) > 1500: raise ValueError(k + ': invalid text')
         if k == 'welcome_theme' and v not in ('ruby','ocean','violet','emerald'): raise ValueError('Unsupported welcome theme')
@@ -63,6 +64,7 @@ class Store:
         CREATE INDEX IF NOT EXISTS chat_blacklist_messages_user ON chat_blacklist_messages(guild,user);
         CREATE INDEX IF NOT EXISTS chat_blacklist_expiry ON chat_blacklist(expires);
         CREATE TABLE IF NOT EXISTS security_locks(guild INTEGER PRIMARY KEY,expires REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS security_quarantine(guild INTEGER NOT NULL,user INTEGER NOT NULL,expires REAL NOT NULL,moderator INTEGER NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(guild,user));
         CREATE TABLE IF NOT EXISTS security_reports(id INTEGER PRIMARY KEY,guild INTEGER NOT NULL,reporter INTEGER NOT NULL,target INTEGER NOT NULL,reason TEXT NOT NULL,created REAL NOT NULL,closed INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS security_reports_scope ON security_reports(guild,reporter,created);
         CREATE TABLE IF NOT EXISTS security_restored(guild INTEGER NOT NULL,old_id INTEGER NOT NULL,new_id INTEGER NOT NULL,kind TEXT NOT NULL,PRIMARY KEY(guild,old_id,kind));
