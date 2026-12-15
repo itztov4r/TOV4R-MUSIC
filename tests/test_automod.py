@@ -118,7 +118,7 @@ class AutoModTest(unittest.TestCase):
         m.id=3
         self.assertEqual(a.reason(m,s.config(1),now=3),"Repeated messages")
         self.assertIsNone(a.reason(m,s.config(1),edited=True,now=4))
-        self.assertEqual({c.name for c in AutoModCommands.__cog_app_commands__},{"mod_history","mod_dismiss"})
+        self.assertEqual({c.name for c in AutoModCommands.__cog_app_commands__},{"mod_history","mod_dismiss","blacklist_add","blacklist_remove","blacklist_list"})
         s.db.close()
 
     def test_sustained_spam_strikes_faster_but_not_instantly(self):
@@ -213,3 +213,38 @@ class BroadcastSpamTest(unittest.TestCase):
         self.assertIsNone(content_reason(cfg,"@everyone meeting at 8",mass=True))
         self.assertEqual(content_reason(cfg,"Stop "+("@here "*6),mass=True),"Mass mentions")
         s.db.close()
+
+class BlacklistTest(unittest.IsolatedAsyncioTestCase):
+    async def test_restriction_warns_each_message_without_ban_strikes(self):
+        from automod import blacklist_set, blacklist_get, blacklist_warn, blacklist_remove, blacklist_prune
+        s=Store(":memory:")
+        self.addCleanup(s.db.close)
+        self.assertEqual(blacklist_set(s,1,2,99,1,"temporary moderation",now=100),160)
+        self.assertIsNone(blacklist_get(s,2,2,now=101))
+        self.assertEqual(blacklist_warn(s,1,2,1000,now=101),(1,True,160))
+        self.assertEqual(blacklist_warn(s,1,2,1001,now=102),(2,False,160))
+        self.assertIsNone(blacklist_warn(s,1,2,1001,now=103))
+        self.assertEqual(s.config(1)["ban_after_3"],False)
+        self.assertEqual(s.all("SELECT * FROM automod_incidents"),[])
+        self.assertIsNone(blacklist_get(s,1,2,now=160))
+        blacklist_prune(s,160)
+        self.assertEqual(s.all("SELECT * FROM chat_blacklist_messages"),[])
+        blacklist_set(s,1,2,99,5,"test",now=200)
+        self.assertTrue(blacklist_remove(s,1,2))
+        self.assertIsNone(blacklist_get(s,1,2,now=201))
+
+    async def test_message_deleted_and_warned_privately(self):
+        from automod import blacklist_set,blacklist_get
+        s=Store(":memory:")
+        self.addCleanup(s.db.close)
+        guild=SimpleNamespace(id=1,owner_id=99,name="test")
+        member=SimpleNamespace(id=2,guild=guild,bot=False,send=AsyncMock())
+        a=AutoMod(SimpleNamespace(store=s,add_listener=Mock(),locks=defaultdict(asyncio.Lock)))
+        blacklist_set(s,1,2,99,5,"test")
+        for mid in (101,102):
+            m=SimpleNamespace(guild=guild,author=member,id=mid,delete=AsyncMock())
+            self.assertTrue(await a.handle(m))
+            m.delete.assert_awaited_once()
+        self.assertEqual(blacklist_get(s,1,2)["warnings"],2)
+        member.send.assert_awaited_once()
+        self.assertEqual(s.all("SELECT * FROM automod_incidents"),[])

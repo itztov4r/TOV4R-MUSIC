@@ -57,6 +57,10 @@ class Store:
         CREATE TABLE IF NOT EXISTS activity(guild INTEGER NOT NULL,user INTEGER NOT NULL,messages INTEGER NOT NULL DEFAULT 0,voice_seconds INTEGER NOT NULL DEFAULT 0,voice_day INTEGER NOT NULL DEFAULT -1,daily_voice_seconds INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(guild,user));
         CREATE TABLE IF NOT EXISTS automod_incidents(id INTEGER PRIMARY KEY,guild INTEGER NOT NULL,user INTEGER NOT NULL,channel INTEGER NOT NULL,message INTEGER NOT NULL,reason TEXT NOT NULL,at REAL NOT NULL,action TEXT NOT NULL,dismissed INTEGER NOT NULL DEFAULT 0,UNIQUE(guild,message));
         CREATE INDEX IF NOT EXISTS automod_member ON automod_incidents(guild,user,at);
+        CREATE TABLE IF NOT EXISTS chat_blacklist(guild INTEGER NOT NULL,user INTEGER NOT NULL,moderator INTEGER NOT NULL,reason TEXT NOT NULL,started REAL NOT NULL,expires REAL NOT NULL,warnings INTEGER NOT NULL DEFAULT 0,last_notice REAL NOT NULL DEFAULT 0,PRIMARY KEY(guild,user));
+        CREATE TABLE IF NOT EXISTS chat_blacklist_messages(guild INTEGER NOT NULL,user INTEGER NOT NULL,message INTEGER NOT NULL,PRIMARY KEY(guild,message),FOREIGN KEY(guild,user) REFERENCES chat_blacklist(guild,user) ON DELETE CASCADE);
+        CREATE INDEX IF NOT EXISTS chat_blacklist_messages_user ON chat_blacklist_messages(guild,user);
+        CREATE INDEX IF NOT EXISTS chat_blacklist_expiry ON chat_blacklist(expires);
         CREATE TABLE IF NOT EXISTS warnings(id INTEGER PRIMARY KEY,guild INTEGER,user INTEGER,moderator INTEGER,reason TEXT,at REAL);
         CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,guild INTEGER,kind TEXT,detail TEXT,at REAL);
         CREATE TABLE IF NOT EXISTS giveaways(message INTEGER PRIMARY KEY,guild INTEGER,channel INTEGER,prize TEXT,ends REAL,count INTEGER,state TEXT DEFAULT 'open',winners TEXT DEFAULT '[]');

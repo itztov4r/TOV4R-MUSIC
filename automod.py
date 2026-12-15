@@ -98,6 +98,39 @@ def second_warning_pending(store,guild,user,event_at,now):
     until=row["until"] or 0
     return until>0 and (now<until or event_at<until)
 
+def blacklist_get(store,guild,user,now=None):
+    now=time.time() if now is None else now
+    return store.one("SELECT * FROM chat_blacklist WHERE guild=? AND user=? AND expires>?",(guild,user,now))
+
+def blacklist_remove(store,guild,user):
+    with store.db:
+        store.db.execute("DELETE FROM chat_blacklist_messages WHERE guild=? AND user=?",(guild,user))
+        return bool(store.db.execute("DELETE FROM chat_blacklist WHERE guild=? AND user=?",(guild,user)).rowcount)
+
+def blacklist_set(store,guild,user,moderator,minutes,reason,now=None):
+    now=time.time() if now is None else now
+    if not 1<=minutes<=10080 or not reason.strip(): raise ValueError("Duration 1–10080 minutes and a reason required.")
+    with store.db:
+        store.db.execute("DELETE FROM chat_blacklist_messages WHERE guild=? AND user=?",(guild,user))
+        store.db.execute("INSERT OR REPLACE INTO chat_blacklist(guild,user,moderator,reason,started,expires) VALUES(?,?,?,?,?,?)",(guild,user,moderator,reason,now,now+minutes*60))
+    return now+minutes*60
+
+def blacklist_warn(store,guild,user,message,now=None):
+    now=time.time() if now is None else now
+    with store.db:
+        row=store.db.execute("SELECT warnings,last_notice,expires FROM chat_blacklist WHERE guild=? AND user=? AND expires>?",(guild,user,now)).fetchone()
+        if not row: return None
+        if not store.db.execute("INSERT OR IGNORE INTO chat_blacklist_messages(guild,user,message) VALUES(?,?,?)",(guild,user,message)).rowcount: return None
+        notify=row["warnings"]==0 or now-row["last_notice"]>=60
+        store.db.execute("UPDATE chat_blacklist SET warnings=warnings+1,last_notice=? WHERE guild=? AND user=?",(now if notify else row["last_notice"],guild,user))
+        return row["warnings"]+1,notify,row["expires"]
+
+def blacklist_prune(store,now=None):
+    now=time.time() if now is None else now
+    with store.db:
+        store.db.execute("DELETE FROM chat_blacklist_messages WHERE EXISTS (SELECT 1 FROM chat_blacklist b WHERE b.guild=chat_blacklist_messages.guild AND b.user=chat_blacklist_messages.user AND b.expires<=?)",(now,))
+        store.db.execute("DELETE FROM chat_blacklist WHERE expires<=?",(now,))
+
 def protected(member):
     # All human members, including administrators and moderators, follow the
     # configured filters. Only the current guild owner is exempt.
@@ -195,6 +228,7 @@ class AutoMod:
     def prune(self,now=None):
         now=time.monotonic() if now is None else now
         self.raid.prune(now)
+        if getattr(self.bot,'store',None) is not None: blacklist_prune(self.bot.store)
         for k,q in list(self.samples.items()):
             if not q or now-q[-1][0]>30: self.samples.pop(k,None)
         for k,q in list(self.pings.items()):
@@ -247,9 +281,31 @@ class AutoMod:
         except discord.HTTPException:
             return "removed; timeout refused"
 
+    async def handle_blacklist(self,message):
+        guild=message.guild
+        member=message.author
+        if not blacklist_get(self.bot.store,guild.id,member.id): return False
+        async with self.bot.locks[("automod",guild.id,member.id)]:
+            if protected(member) or not blacklist_get(self.bot.store,guild.id,member.id): return False
+            try:
+                await message.delete()
+            except discord.NotFound:
+                return True
+            except discord.HTTPException:
+                # Do not record a warning for a message that could not be removed.
+                return False
+            result=blacklist_warn(self.bot.store,guild.id,member.id,message.id)
+            if result and result[1]:
+                count,_,expires=result
+                try:
+                    await member.send(f"TOV4R • {guild.name}: temporary chat restriction. Message removed; restriction warning #{count}. Ends <t:{int(expires)}:R>. Contact the server owner if this is an error.",allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException: pass
+            return True
+
     async def handle(self,message,edited=False):
         member=message.author; guild=message.guild
         if protected(member): return False
+        if await self.handle_blacklist(message): return True
         cfg=self.bot.store.config(guild.id)
         if (not edited and guild.id == self.raid_guild and cfg["security_enabled"]
                 and self.raid.spam(member.id, member.joined_at, message.id, message.content, time.monotonic())):
@@ -360,6 +416,39 @@ class AutoModCommands(commands.Cog):
         if target and i.user.id!=i.guild.owner_id and target.top_role>=i.user.top_role: return await reply(i,"Cannot moderate this member.")
         self.bot.store.run("UPDATE automod_incidents SET dismissed=1 WHERE guild=? AND id=?",(i.guild_id,case_id))
         await reply(i,"Case dismissed. Existing sanctions are not reversed; use /untimeout or /unban if appropriate.")
+    @app_commands.guild_only()
+    @app_commands.command(description="Owner: temporarily restrict a member's chat and record separate warnings")
+    async def blacklist_add(self,i:discord.Interaction,member:discord.Member,minutes:app_commands.Range[int,1,10080],reason:app_commands.Range[str,1,300]):
+        if i.user.id!=i.guild.owner_id: return await reply(i,"Server owner only.")
+        if protected(member): return await reply(i,"The server owner and bots are exempt.")
+        if not reason.strip(): return await reply(i,"A moderation reason is required.")
+        if not i.guild.me or not i.guild.me.guild_permissions.manage_messages:
+            return await reply(i,"Bot needs Manage Messages.")
+        await i.response.defer(ephemeral=True)
+        async with self.bot.locks[("automod",i.guild_id,member.id)]:
+            expires=blacklist_set(self.bot.store,i.guild_id,member.id,i.user.id,minutes,reason)
+        try:
+            await member.send(f"TOV4R • {i.guild.name}: temporary chat restriction until <t:{int(expires)}:F>. Reason: {reason}. Messages will be removed and counted separately; no automatic ban for the restriction. Contact the server owner to appeal.",allowed_mentions=discord.AllowedMentions.none())
+            delivery="Member notified privately."
+        except discord.HTTPException:
+            delivery="Private notification unavailable."
+        await reply(i,f"Chat restriction enabled for user {member.id} until <t:{int(expires)}:F>. {delivery}")
+
+    @app_commands.guild_only()
+    @app_commands.command(description="Owner: end a member's temporary chat restriction")
+    async def blacklist_remove(self,i:discord.Interaction,member:discord.User):
+        if i.user.id!=i.guild.owner_id: return await reply(i,"Server owner only.")
+        async with self.bot.locks[("automod",i.guild_id,member.id)]:
+            removed=blacklist_remove(self.bot.store,i.guild_id,member.id)
+        await reply(i,"Chat restriction removed." if removed else "No restriction for this user.")
+
+    @app_commands.guild_only()
+    @app_commands.command(description="Owner: privately list active chat restrictions")
+    async def blacklist_list(self,i:discord.Interaction):
+        if i.user.id!=i.guild.owner_id: return await reply(i,"Server owner only.")
+        rows=self.bot.store.all("SELECT user,expires,warnings FROM chat_blacklist WHERE guild=? AND expires>? ORDER BY expires LIMIT 20",(i.guild_id,time.time()))
+        await reply(i,"\n".join(f"{r['user']} • ends <t:{int(r['expires'])}:R> • {r['warnings']} warnings" for r in rows) or "No active chat restrictions.")
+
     async def cog_app_command_error(self,i,error):
         await reply(i,"Moderation permission required or action unavailable.")
 
