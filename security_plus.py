@@ -36,13 +36,15 @@ def insult_reason(body):
     return None
 
 def lockdown_active(bot,guild,cfg,member,channel):
+    row=bot.store.one("SELECT expires FROM security_locks WHERE guild=? AND expires>?",(guild.id,time.time()))
+    raid=cfg.get("raid_chat_lock") and bot.security.paused(guild.id)
+    if not row and not raid: return False
     if member.bot or member.id==guild.owner_id or member.guild_permissions.administrator or member.guild_permissions.manage_messages:
         return False
     if not public_access(bot,guild,channel): return False
-    row=bot.store.one("SELECT expires FROM security_locks WHERE guild=? AND expires>?",(guild.id,time.time()))
     if row: return True
     joined=getattr(member,"joined_at",None)
-    return bool(cfg.get("raid_chat_lock") and bot.security.paused(guild.id) and joined and 0<=(discord.utils.utcnow()-joined).total_seconds()<300)
+    return bool(joined and 0<=(discord.utils.utcnow()-joined).total_seconds()<300)
 
 def explicit_mentions(message):
     visible=re.sub(r"\x60\x60\x60[\s\S]*?\x60\x60\x60|\x60[^\x60\n]*\x60","",message.content)
@@ -56,6 +58,7 @@ async def ghost_alert(bot,before,after=None):
     cfg=bot.store.config(guild.id)
     if not cfg["security_enabled"] or not cfg.get("anti_ghost",True): return
     if before.id in bot.automod.own_deletions: return
+    if not public_access(bot,guild,before.channel): return
     old=explicit_mentions(before)
     new=explicit_mentions(after) if after is not None else set()
     if not old-new: return

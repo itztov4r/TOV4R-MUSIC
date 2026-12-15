@@ -25,3 +25,10 @@ class OwnerCommandsTest(unittest.IsolatedAsyncioTestCase):
         i.type=discord.InteractionType.autocomplete
         self.assertFalse(await OwnerCommandTree.interaction_check(None,i))
         response.autocomplete.assert_awaited_once_with([])
+
+    async def test_report_only_public_exception(self):
+        response=SimpleNamespace(is_done=lambda:False,send_message=AsyncMock(),autocomplete=AsyncMock())
+        i=SimpleNamespace(guild=SimpleNamespace(owner_id=10),user=SimpleNamespace(id=20),type=discord.InteractionType.application_command,response=response,data={"name":"report_member","type":1})
+        self.assertTrue(await OwnerCommandTree.interaction_check(None,i))
+        i.data={"name":"security","type":1}
+        self.assertFalse(await OwnerCommandTree.interaction_check(None,i))

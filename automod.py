@@ -337,7 +337,7 @@ class AutoMod:
                 and self.raid.spam(member.id, member.joined_at, message.id, message.content, time.monotonic())):
             if await self.ban_raid_spammer(member):
                 return True
-        if cfg['security_enabled'] and (cfg.get('anti_scam',True) or guild.id == 1575858038676521082) and scam_link(message.content):
+        if cfg['security_enabled'] and cfg.get('anti_scam',True) and scam_link(message.content):
             try:
                 self.own_deletions[message.id]=time.monotonic()
                 await message.delete()
