@@ -11,7 +11,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from verification_gate import public_access
-from security_plus import profile_limits, media_reason, insult_reason, lockdown_active
+from security_plus import profile_limits, media_reason, insult_reason, lockdown_active, notify_warning_removed
 
 log=logging.getLogger("tov4r.automod")
 WINDOW=86400
@@ -439,12 +439,18 @@ class AutoModCommands(commands.Cog):
     @app_commands.checks.has_permissions(moderate_members=True)
     @app_commands.command(description="Dismiss an incorrect AutoMod case from escalation")
     async def mod_dismiss(self,i:discord.Interaction,case_id:app_commands.Range[int,1,2147483647]):
-        r=self.bot.store.one("SELECT user FROM automod_incidents WHERE guild=? AND id=?",(i.guild_id,case_id))
+        r=self.bot.store.one("SELECT user,dismissed FROM automod_incidents WHERE guild=? AND id=?",(i.guild_id,case_id))
         if not r: return await reply(i,"Case not found.")
+        if r["dismissed"]: return await reply(i,"Case already dismissed.")
         target=i.guild.get_member(r["user"])
         if target and i.user.id!=i.guild.owner_id and target.top_role>=i.user.top_role: return await reply(i,"Cannot moderate this member.")
-        self.bot.store.run("UPDATE automod_incidents SET dismissed=1 WHERE guild=? AND id=?",(i.guild_id,case_id))
-        await reply(i,"Case dismissed. Existing sanctions are not reversed; use /untimeout or /unban if appropriate.")
+        await i.response.defer(ephemeral=True)
+        async with self.bot.locks[("automod",i.guild_id,r["user"])]:
+            n=self.bot.store.run("UPDATE automod_incidents SET dismissed=1 WHERE guild=? AND id=? AND dismissed=0",(i.guild_id,case_id)).rowcount
+        if not n: return await reply(i,"Case already dismissed or no longer available.")
+        delivered=await notify_warning_removed(self.bot,i.guild,r["user"],n,case_id=case_id,recipient=target)
+        status="Member notified privately." if delivered else "Case dismissed, but private notification unavailable."
+        await reply(i,status+" Existing sanctions are not reversed; use /untimeout or /unban if appropriate.")
     @app_commands.guild_only()
     @app_commands.command(description="Owner: temporarily restrict a member's chat and record separate warnings")
     async def blacklist_add(self,i:discord.Interaction,member:discord.Member,minutes:app_commands.Range[int,1,10080],reason:app_commands.Range[str,1,300]):

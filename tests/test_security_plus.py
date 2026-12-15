@@ -36,3 +36,33 @@ class SecurityPlusTest(unittest.TestCase):
         self.assertEqual(len(recovery_plan(self.s,g,bid)),1)
         g.id=2
         with self.assertRaises(ValueError): recovery_plan(self.s,g,bid)
+
+class WarningNoticeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_notice_only_for_real_removal(self):
+        from unittest.mock import AsyncMock
+        from security_plus import notify_warning_removed
+        s=Store(":memory:")
+        self.addCleanup(s.db.close)
+        s.update(1,{"language":"darija"})
+        user=SimpleNamespace(send=AsyncMock())
+        guild=SimpleNamespace(id=1,name="Example",get_member=lambda uid:user)
+        bot=SimpleNamespace(store=s)
+        self.assertFalse(await notify_warning_removed(bot,guild,2,0))
+        user.send.assert_not_awaited()
+        self.assertTrue(await notify_warning_removed(bot,guild,2,1,case_id=42))
+        body=user.send.await_args.args[0]
+        self.assertIn("T7yed lik 1 warn",body)
+        self.assertIn("#42",body)
+
+    async def test_closed_dm_does_not_raise(self):
+        import discord
+        from unittest.mock import AsyncMock
+        from security_plus import notify_warning_removed
+        s=Store(":memory:")
+        self.addCleanup(s.db.close)
+        response=SimpleNamespace(status=403,reason="Forbidden")
+        user=SimpleNamespace(send=AsyncMock(side_effect=discord.Forbidden(response,"DM closed")))
+        guild=SimpleNamespace(id=1,name="Example",get_member=lambda uid:None)
+        bot=SimpleNamespace(store=s,fetch_user=AsyncMock(return_value=user))
+        self.assertFalse(await notify_warning_removed(bot,guild,2,2))
+        bot.fetch_user.assert_awaited_once_with(2)

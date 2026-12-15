@@ -121,6 +121,24 @@ async def answer(i,text,**kwargs):
     if i.response.is_done(): await i.followup.send(text,ephemeral=True,allowed_mentions=discord.AllowedMentions.none(),**kwargs)
     else: await i.response.send_message(text,ephemeral=True,allowed_mentions=discord.AllowedMentions.none(),**kwargs)
 
+async def notify_warning_removed(bot,guild,user_id,count,case_id=None,recipient=None):
+    """Send only after a real dismissal. DM failure never reverses moderation."""
+    if count<=0: return False
+    lang=bot.store.config(guild.id)["language"]
+    case=f" (#{case_id})" if case_id is not None else ""
+    if lang=="fr":
+        body=f"✅ TOV4R • {guild.name}\n{count} avertissement(s) automatique(s) retiré(s){case}. Ils ne comptent plus dans les sanctions futures. Un timeout ou ban déjà appliqué reste inchangé."
+    elif lang=="darija":
+        body=f"✅ TOV4R • {guild.name}\nT7yed lik {count} warn automatique{case}. Ma b9ach kayt7seb f sanctions. Ila 3ndk mute wla ban déjà appliqué, ba9i kifma howa."
+    else:
+        body=f"✅ TOV4R • {guild.name}\n{count} automatic warning(s) removed{case}. They no longer count toward future sanctions. Existing timeouts or bans are unchanged."
+    try:
+        target=recipient or guild.get_member(user_id) or await bot.fetch_user(user_id)
+        await target.send(body,allowed_mentions=discord.AllowedMentions.none())
+        return True
+    except discord.HTTPException:
+        return False
+
 def owner(i): return i.guild is not None and i.user.id==i.guild.owner_id
 
 class SecurityPlus(commands.Cog):
@@ -161,9 +179,13 @@ class SecurityPlus(commands.Cog):
     async def warn_reset(self,i:discord.Interaction,member:discord.User,confirm:bool=False):
         if not owner(i): return await answer(i,"Server owner only.")
         if not confirm: return await answer(i,"Use confirm:True. Manual warnings and active timeouts are unchanged.")
+        await i.response.defer(ephemeral=True)
         async with self.bot.locks[("automod",i.guild_id,member.id)]:
             n=self.bot.store.run("UPDATE automod_incidents SET dismissed=1 WHERE guild=? AND user=? AND dismissed=0",(i.guild_id,member.id)).rowcount
-        await answer(i,f"Dismissed {n} automatic cases. Use /untimeout or /unban separately if needed.")
+        if not n: return await answer(i,"No active automatic cases to dismiss.")
+        delivered=await notify_warning_removed(self.bot,i.guild,member.id,n,recipient=member)
+        status="Member notified privately." if delivered else "Warnings removed, but private notification unavailable."
+        await answer(i,f"Dismissed {n} automatic cases. {status} Use /untimeout or /unban separately if needed.")
     @security.command(name="reports",description="Review private member reports")
     async def reports(self,i:discord.Interaction,report_id:int|None=None,close:bool=False):
         if not owner(i): return await answer(i,"Server owner only.")
