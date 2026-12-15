@@ -1,0 +1,38 @@
+import unittest
+from collections import deque
+from types import SimpleNamespace
+from store import Store
+from security_plus import profile_limits,media_reason,explicit_mentions,report_add,insult_reason,recovery_plan
+from community_tools import save_backup
+
+class SecurityPlusTest(unittest.TestCase):
+    def setUp(self): self.s=Store(":memory:")
+    def tearDown(self): self.s.db.close()
+    def test_profiles(self):
+        self.assertEqual(profile_limits(self.s.config(1)),(6,3,4))
+        self.s.update(1,{"security_profile":"strict"})
+        self.assertEqual(profile_limits(self.s.config(1)),(5,3,3))
+        with self.assertRaises(ValueError): self.s.update(1,{"security_profile":"bad"})
+    def test_media(self):
+        q=deque()
+        for i in range(3):
+            m=SimpleNamespace(content="",id=i,attachments=[object()],stickers=[])
+            self.assertEqual(media_reason(m,q,i,3),i==2)
+        self.assertFalse(media_reason(m,q,3,3))
+    def test_mentions(self):
+        m=SimpleNamespace(content="hi <@123> \x60<@456>\x60",raw_mentions=[123,456],author=SimpleNamespace(id=1))
+        self.assertEqual(explicit_mentions(m),{123})
+    def test_reports(self):
+        rid=report_add(self.s,1,2,3,"spam report",100)
+        self.assertGreater(rid,0)
+        with self.assertRaises(ValueError): report_add(self.s,1,2,3,"spam",101)
+        self.assertGreater(report_add(self.s,2,2,3,"spam",101),rid)
+    def test_insults(self):
+        self.assertIsNone(insult_reason("hello friend"))
+        self.assertEqual(insult_reason("va te faire foutre"),"Insult filter")
+    def test_recovery_scope(self):
+        bid=save_backup(self.s,1,{"guild":{"id":"1"},"roles":[{"id":"2","name":"Admin","managed":False,"is_everyone":False,"permissions":["administrator"]}],"channels":[]})
+        g=SimpleNamespace(id=1,get_role=lambda x:None,get_channel=lambda x:None,roles=[],channels=[])
+        self.assertEqual(len(recovery_plan(self.s,g,bid)),1)
+        g.id=2
+        with self.assertRaises(ValueError): recovery_plan(self.s,g,bid)

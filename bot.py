@@ -72,6 +72,10 @@ class OwnerCommandTree(app_commands.CommandTree):
     async def interaction_check(self,interaction):
         if server_owner(interaction.guild,interaction.user):
             return True
+        # The only public slash command is a private report submission.
+        data=getattr(interaction,'data',None) or {}
+        if interaction.guild and interaction.type==discord.InteractionType.application_command and data.get('name')=='report_member' and data.get('type',1)==1:
+            return True
         if interaction.type==discord.InteractionType.autocomplete:
             await interaction.response.autocomplete([])
         else:
@@ -103,6 +107,8 @@ class Community(commands.Bot):
         log.info('Authenticated application ID: %s',self.application_id)
         await self.add_cog(Features(self))
         await self.add_cog(AutoModCommands(self))
+        from security_plus import SecurityPlus
+        await self.add_cog(SecurityPlus(self))
         from developer_edition import DeveloperEdition
         await self.add_cog(DeveloperEdition(self))
         from ai_agent import AIAgent
@@ -476,9 +482,13 @@ class Community(commands.Bot):
     async def on_message_delete(self,message):
         # Do not copy deleted private messages into general moderation logs.
         if message.guild and not message.author.bot:
+            from security_plus import ghost_alert
+            await ghost_alert(self,message)
             await self.audit(message.guild,'Message deleted',f'User {message.author.id} • Channel {message.channel.id}')
     async def on_message_edit(self,before,after):
         if after.guild and isinstance(after.author,discord.Member) and not after.author.bot and before.content != after.content:
+            from security_plus import ghost_alert
+            await ghost_alert(self,before,after)
             await self.automod.handle(after,edited=True)
     async def on_guild_channel_create(self,channel):
         if gate_active(self,channel.guild.id):
@@ -642,6 +652,8 @@ class Community(commands.Bot):
                     log.exception('Automatic security backup failed guild=%s',guild.id)
                 await asyncio.sleep(0)
         self.automod.prune(now)
+        self.store.run('DELETE FROM security_locks WHERE expires<=?',(time.time(),))
+        self.store.run('DELETE FROM security_reports WHERE created<=?',(time.time()-30*86400,))
         self.store.run('DELETE FROM automod_incidents WHERE at<=?',(time.time()-RETENTION,))
         for key in list(self.spam):
             if not self.spam[key] or now-self.spam[key][-1]>60: del self.spam[key]

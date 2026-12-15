@@ -11,6 +11,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from verification_gate import public_access
+from security_plus import profile_limits, media_reason, insult_reason, lockdown_active
 
 log=logging.getLogger("tov4r.automod")
 WINDOW=86400
@@ -26,7 +27,7 @@ RAID_FLOOD_LIMIT=8
 RAID_REPEAT_LIMIT=4
 SPAM_WARN_COOLDOWN=5
 OTHER_WARN_COOLDOWN=30
-SPAM_REASONS=('Message flood','Repeated messages','Mass mentions')
+SPAM_REASONS=('Message flood','Repeated messages','Mass mentions','Media spam')
 INVITE=re.compile(r"(?:discord\.gg/|discord(?:app)?\.com/invite/)",re.I)
 LINK=re.compile(r"(?:https?://|www\.)\S+",re.I)
 
@@ -191,6 +192,8 @@ class AutoMod:
         self.bot=bot
         self.samples=defaultdict(deque)
         self.pings=defaultdict(deque)
+        self.media=defaultdict(deque)
+        self.own_deletions={}
         self.raid_guild = int(os.getenv("GUARD_GUILD") or 0)
         self.raid = RaidWatch()
         bot.add_listener(self.raid_join, "on_member_join")
@@ -234,6 +237,10 @@ class AutoMod:
         if getattr(self.bot,'store',None) is not None: blacklist_prune(self.bot.store)
         for k,q in list(self.samples.items()):
             if not q or now-q[-1][0]>30: self.samples.pop(k,None)
+        for k,q in list(self.media.items()):
+            if not q or now-q[-1][0]>30: self.media.pop(k,None)
+        for mid,at in list(self.own_deletions.items()):
+            if now-at>120: self.own_deletions.pop(mid,None)
         for k,q in list(self.pings.items()):
             if not q or now-q[-1][0]>PING_WINDOW: self.pings.pop(k,None)
     def reason(self,message,cfg,edited=False,now=None):
@@ -248,7 +255,13 @@ class AutoMod:
             if all(mid!=message.id for _,mid in p): p.append((now,message.id))
             while len(p)>PING_LIMIT: p.popleft()
             if len(p)>=PING_LIMIT: return "Mass mentions"
+        if not reason and cfg["security_enabled"] and cfg.get("anti_insults",False):
+            reason=insult_reason(message.content)
         if reason or edited or not cfg["antispam"]: return reason
+        flood_limit,repeat_limit,media_limit=profile_limits(cfg)
+        if cfg["security_enabled"] and cfg.get("anti_media",True):
+            if media_reason(message,self.media[key],now,media_limit):
+                return "Media spam"
         q=self.samples[key]
         # Compare in memory only, using process-local hashes; no stored content.
         normalized=unicodedata.normalize("NFKC",message.content).casefold()
@@ -258,9 +271,9 @@ class AutoMod:
         while q and now-q[0][0]>SPAM_WINDOW: q.popleft()
         if any(mid==message.id for _,mid,_ in q): return None
         q.append((now,message.id,fingerprint))
-        while len(q)>FLOOD_LIMIT: q.popleft()
-        if len(q)>=FLOOD_LIMIT: return "Message flood"
-        if fingerprint is not None and sum(h==fingerprint for _,_,h in q)>=REPEAT_LIMIT: return "Repeated messages"
+        while len(q)>flood_limit: q.popleft()
+        if len(q)>=flood_limit: return "Message flood"
+        if fingerprint is not None and sum(h==fingerprint for _,_,h in q)>=repeat_limit: return "Repeated messages"
         return None
     async def second_warning_timeout(self,guild,member,iid):
         try:
@@ -282,6 +295,7 @@ class AutoMod:
             key=(guild.id,live.id)
             self.samples.pop(key,None)
             self.pings.pop(key,None)
+            self.media.pop(key,None)
             return "timeout 1 min (or existing longer timeout)"
         except discord.HTTPException:
             return "removed; timeout refused"
@@ -293,6 +307,7 @@ class AutoMod:
         async with self.bot.locks[("automod",guild.id,member.id)]:
             if protected(member) or not blacklist_get(self.bot.store,guild.id,member.id): return False
             try:
+                self.own_deletions[message.id]=time.monotonic()
                 await message.delete()
             except discord.NotFound:
                 return True
@@ -312,12 +327,19 @@ class AutoMod:
         if protected(member): return False
         if await self.handle_blacklist(message): return True
         cfg=self.bot.store.config(guild.id)
+        if cfg['security_enabled'] and lockdown_active(self.bot,guild,cfg,member,message.channel):
+            try:
+                self.own_deletions[message.id]=time.monotonic()
+                await message.delete()
+            except discord.HTTPException: pass
+            return True
         if (not edited and guild.id == self.raid_guild and cfg["security_enabled"]
                 and self.raid.spam(member.id, member.joined_at, message.id, message.content, time.monotonic())):
             if await self.ban_raid_spammer(member):
                 return True
-        if guild.id == 1575858038676521082 and cfg["security_enabled"] and scam_link(message.content):
+        if cfg['security_enabled'] and (cfg.get('anti_scam',True) or guild.id == 1575858038676521082) and scam_link(message.content):
             try:
+                self.own_deletions[message.id]=time.monotonic()
                 await message.delete()
                 result = "تحيدات الرسالة"
             except discord.NotFound:
@@ -334,7 +356,9 @@ class AutoMod:
         if not reason: return False
         async with self.bot.locks[("automod",guild.id,member.id)]:
             if protected(member): return False
-            try: await message.delete()
+            try:
+                self.own_deletions[message.id]=time.monotonic()
+                await message.delete()
             except discord.NotFound: return True
             except discord.HTTPException:
                 return True  # No strike or timeout for an unsuccessful deletion.
@@ -374,7 +398,7 @@ class AutoMod:
                 except discord.NotFound: action="removed; member no longer available"
                 except discord.HTTPException: action="removed; ban refused"
             elif not cfg["ban_after_3"]:
-                mins=escalation(count) if cfg["automod_progressive"] and reason in ("Message flood","Repeated messages","Mass mentions") else 0
+                mins=escalation(count) if cfg["automod_progressive"] and reason in SPAM_REASONS else 0
                 if mins and not protected(member) and not member.guild_permissions.administrator and guild.me and guild.me.guild_permissions.moderate_members and member.top_role<guild.me.top_role and not member.is_timed_out():
                     try:
                         await member.timeout(timedelta(minutes=mins),reason=f"TOV4R AutoMod case {iid}: {reason}")
