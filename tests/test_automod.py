@@ -32,7 +32,7 @@ class AutoModTest(unittest.TestCase):
         s=Store(":memory:")
         iid,n=incident(s,1,2,3,4,"Message flood",100)
         self.assertEqual(n,1)
-        self.assertIsNone(incident(s,1,2,3,5,"Message flood",109))
+        self.assertIsNone(incident(s,1,2,3,5,"Message flood",104))
         self.assertIsNone(incident(s,1,2,3,4,"Message flood",140))
         self.assertEqual(incident(s,2,2,3,4,"Message flood",140)[1],1)
         s.run("UPDATE automod_incidents SET dismissed=1 WHERE id=?",(iid,))
@@ -125,10 +125,10 @@ class AutoModTest(unittest.TestCase):
         s=Store(":memory:")
         cfg={"ban_after_3":True,"automod_ban_start":90000}
         self.assertEqual(incident(s,1,2,3,100,"Repeated messages",100)[1],1)
-        self.assertIsNone(incident(s,1,2,3,101,"Message flood",109.9))
-        self.assertEqual(incident(s,1,2,3,102,"Message flood",110)[1],2)
-        self.assertEqual(incident(s,1,2,3,103,"Message flood",120)[1],3)
-        self.assertEqual(policy_count(s,1,2,cfg,120),3)
+        self.assertIsNone(incident(s,1,2,3,101,"Message flood",104.9))
+        self.assertEqual(incident(s,1,2,3,102,"Message flood",105)[1],2)
+        self.assertEqual(incident(s,1,2,3,103,"Message flood",110)[1],3)
+        self.assertEqual(policy_count(s,1,2,cfg,110),3)
         self.assertIsNone(incident(s,1,2,3,104,"Mass mentions",130))
         s.db.close()
 
