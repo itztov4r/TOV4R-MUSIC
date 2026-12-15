@@ -23,7 +23,7 @@ REPEAT_LIMIT=4
 SPAM_WINDOW=8
 SPAM_WARN_COOLDOWN=10
 OTHER_WARN_COOLDOWN=30
-SPAM_REASONS=('Message flood','Repeated messages')
+SPAM_REASONS=('Message flood','Repeated messages','Direct member mention')
 INVITE=re.compile(r"(?:discord\.gg/|discord(?:app)?\.com/invite/)",re.I)
 LINK=re.compile(r"(?:https?://|www\.)\S+",re.I)
 
@@ -70,6 +70,14 @@ def content_reason(cfg,text,mentions=0,mass=False):
     if cfg["anti_invites"] and INVITE.search(text): return "Discord invite"
     if cfg["anti_links"] and LINK.search(text): return "External link"
     return None
+
+def direct_member_mention(message):
+    """Match explicit user tags, not reply-generated pings, self-tags or code."""
+    visible=re.sub(r"```[\s\S]*?```|`[^`\n]*`","",message.content)
+    explicit={int(uid) for uid in re.findall(r"(?<!\\)<@!?(\d+)>",visible)}
+    targets=(explicit & set(message.raw_mentions))-{message.author.id}
+    bots={u.id for u in getattr(message,"mentions",()) if u.bot}
+    return bool(targets-bots)
 
 def escalation(count):
     return 5 if count>=5 else 1 if count>=3 else 0
@@ -211,6 +219,8 @@ class AutoMod:
             if all(mid!=message.id for _,mid in p): p.append((now,message.id))
             while len(p)>PING_LIMIT: p.popleft()
             if len(p)>=PING_LIMIT: return "Mass mentions"
+        if cfg["security_enabled"] and direct_member_mention(message):
+            return "Direct member mention"
         if reason or edited or not cfg["antispam"]: return reason
         q=self.samples[key]
         # Compare in memory only, using process-local hashes; no stored content.
