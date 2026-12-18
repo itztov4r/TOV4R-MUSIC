@@ -96,3 +96,34 @@ class SecurityV4Test(unittest.TestCase):
         self.assertFalse(quarantine_matches(member,row,now.timestamp()))
         member.guild_permissions=discord.Permissions(administrator=True)
         self.assertFalse(quarantine_allowed(guild,member))
+
+class HealthAppealTest(unittest.TestCase):
+    def test_appeal_scope_and_dedup(self):
+        from automod import incident
+        from security_plus import add_appeal
+        s=Store(":memory:")
+        self.addCleanup(s.db.close)
+        iid,_=incident(s,1,2,3,4,"Message flood",100)
+        with self.assertRaises(ValueError): add_appeal(s,1,9,iid,"test reason",101)
+        with self.assertRaises(ValueError): add_appeal(s,2,2,iid,"test reason",101)
+        self.assertGreater(add_appeal(s,1,2,iid,"test reason",101),0)
+        with self.assertRaises(ValueError): add_appeal(s,1,2,iid,"test reason",102)
+
+    def test_score_is_configuration_only(self):
+        import discord
+        from security_plus import security_score
+        s=Store(":memory:")
+        self.addCleanup(s.db.close)
+        g=SimpleNamespace(id=1,me=SimpleNamespace(guild_permissions=discord.Permissions.none()))
+        self.assertEqual(security_score(s,g,100)["score"],0)
+        s.update(1,{"security_enabled":True})
+        self.assertEqual(security_score(s,g,100)["score"],50)
+
+    def test_health(self):
+        from security_plus import health_data
+        import time
+        bot=SimpleNamespace(is_ready=lambda:True,latency=.05,process_started=time.monotonic()-10)
+        data=health_data(bot)
+        self.assertTrue(data["online"])
+        self.assertEqual(data["gateway_latency_ms"],50)
+        self.assertGreaterEqual(data["uptime_seconds"],10)

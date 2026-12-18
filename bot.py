@@ -74,7 +74,7 @@ class OwnerCommandTree(app_commands.CommandTree):
             return True
         # The only public slash command is a private report submission.
         data=getattr(interaction,'data',None) or {}
-        if interaction.guild and interaction.type==discord.InteractionType.application_command and data.get('name')=='report_member' and data.get('type',1)==1:
+        if interaction.type==discord.InteractionType.application_command and data.get('type',1)==1 and (data.get('name')=='appeal' or (interaction.guild and data.get('name')=='report_member')):
             return True
         if interaction.type==discord.InteractionType.autocomplete:
             await interaction.response.autocomplete([])
@@ -98,6 +98,7 @@ class Community(commands.Bot):
         self.voice_previous=set()
         self.voice_sample_at=None
         self.security=SecurityMonitor()
+        self.process_started=time.monotonic()
         self.last_security_backup_check=float('-inf')
         self.automod=AutoMod(self)
     async def setup_hook(self):
@@ -655,6 +656,7 @@ class Community(commands.Bot):
         self.store.run('DELETE FROM security_locks WHERE expires<=?',(time.time(),))
         self.store.run('DELETE FROM security_quarantine WHERE expires<=?',(time.time(),))
         self.store.run('DELETE FROM security_reports WHERE created<=?',(time.time()-30*86400,))
+        self.store.run('DELETE FROM security_appeals WHERE created<=?',(time.time()-30*86400,))
         self.store.run('DELETE FROM automod_incidents WHERE at<=?',(time.time()-RETENTION,))
         for key in list(self.spam):
             if not self.spam[key] or now-self.spam[key][-1]>60: del self.spam[key]

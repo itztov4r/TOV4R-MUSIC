@@ -65,6 +65,7 @@ class Store:
         CREATE INDEX IF NOT EXISTS chat_blacklist_expiry ON chat_blacklist(expires);
         CREATE TABLE IF NOT EXISTS security_locks(guild INTEGER PRIMARY KEY,expires REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS security_quarantine(guild INTEGER NOT NULL,user INTEGER NOT NULL,expires REAL NOT NULL,moderator INTEGER NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(guild,user));
+        CREATE TABLE IF NOT EXISTS security_appeals(id INTEGER PRIMARY KEY,guild INTEGER NOT NULL,user INTEGER NOT NULL,case_id INTEGER NOT NULL,reason TEXT NOT NULL,created REAL NOT NULL,decision TEXT NOT NULL DEFAULT 'pending',UNIQUE(guild,user,case_id));
         CREATE TABLE IF NOT EXISTS security_reports(id INTEGER PRIMARY KEY,guild INTEGER NOT NULL,reporter INTEGER NOT NULL,target INTEGER NOT NULL,reason TEXT NOT NULL,created REAL NOT NULL,closed INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS security_reports_scope ON security_reports(guild,reporter,created);
         CREATE TABLE IF NOT EXISTS security_restored(guild INTEGER NOT NULL,old_id INTEGER NOT NULL,new_id INTEGER NOT NULL,kind TEXT NOT NULL,PRIMARY KEY(guild,old_id,kind));

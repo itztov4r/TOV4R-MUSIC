@@ -23,4 +23,4 @@ class TicketV8Test(unittest.TestCase):
         self.s.run('INSERT INTO tickets(channel,guild,owner) VALUES(12,22,33)')
         self.assertFalse(self.s.reopen_ticket(22,11,190))
     def test_commands(self):
-        self.assertEqual({c.name for c in TicketPremium.__cog_app_commands__},{'ticket_add','ticket_remove','ticket_rename','ticket_priority','ticket_control','ticket_history','ticket_stats'})
+        self.assertEqual({c.name for c in TicketPremium.__cog_app_commands__},{'ticket_setup','ticket_add','ticket_remove','ticket_rename','ticket_priority','ticket_control','ticket_history','ticket_stats'})

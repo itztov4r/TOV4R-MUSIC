@@ -33,12 +33,13 @@ async def start_dashboard(bot):
         if name not in ('app.js','style.css','public.js'): raise web.HTTPNotFound()
         return web.FileResponse(Path(__file__).parent/'web'/name)
     async def state(request):
+        from security_plus import security_score, health_data
         guilds=[]
         for g in bot.guilds:
             cfg=bot.store.config(g.id)
             # Send Discord IDs as strings: JS numbers cannot preserve snowflake precision.
             cfg={k:str(v) if k.endswith(('_channel','_category','_role')) or k in ('autorole','voice_creator') else v for k,v in cfg.items()}
-            guilds.append(dict(id=str(g.id),name=g.name,members=g.member_count,config=cfg,
+            guilds.append(dict(id=str(g.id),name=g.name,members=g.member_count,config=cfg,security=security_score(bot.store,g),
               channels=[{'id':str(c.id),'name':c.name,'type':str(c.type)} for c in g.channels],
               roles=[{'id':str(r.id),'name':r.name} for r in g.roles],
               rooms=bot.store.one('SELECT COUNT(*) n FROM rooms WHERE guild=?',(g.id,))['n'],
@@ -46,7 +47,7 @@ async def start_dashboard(bot):
               giveaways=bot.store.one("SELECT COUNT(*) n FROM giveaways WHERE guild=? AND state='open'",(g.id,))['n'],
               leaderboard=[{'user':str(r['user']),'points':r['points']} for r in bot.store.all('SELECT user,points FROM xp WHERE guild=? ORDER BY points DESC LIMIT 10',(g.id,))],
               events=bot.store.all('SELECT kind,detail,at FROM events WHERE guild=? ORDER BY id DESC LIMIT 30',(g.id,))))
-        return web.json_response({'online':bot.is_ready(),'name':str(bot.user) if bot.user else 'Starting','guilds':guilds})
+        return web.json_response({'online':bot.is_ready(),'name':str(bot.user) if bot.user else 'Starting','guilds':guilds,'health':health_data(bot)})
     async def update(request):
         from bot import safe_role
         from setup_service import reserved_staff_role
@@ -77,6 +78,10 @@ async def start_dashboard(bot):
             'process_uptime_seconds':int(time.monotonic()-started)},
             headers={'Access-Control-Allow-Origin':'https://tov4r.xyz','Vary':'Origin'})
     async def public_page(request): return web.FileResponse(Path(__file__).parent/'web/public.html')
+    async def healthz(request):
+        ready=bot.is_ready()
+        return web.json_response({'online':ready},status=200 if ready else 503)
+    app.router.add_get('/healthz',healthz)
     app.router.add_get('/public/stats',public_stats)
     app.router.add_get('/status',public_page)
     app.router.add_get('/',index); app.router.add_get('/assets/{name}',asset)

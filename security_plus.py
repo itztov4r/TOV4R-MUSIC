@@ -1,6 +1,8 @@
 """Owner-controlled security tools: bounded moderation, reports and safe recovery."""
 import re
 import time
+import math
+import resource
 import unicodedata
 from datetime import timedelta
 import discord
@@ -154,6 +156,45 @@ def quarantine_allowed(guild,member):
         and not member.guild_permissions.administrator and guild.me.guild_permissions.moderate_members
         and guild.me.top_role>member.top_role)
 
+def health_data(bot):
+    ready=bot.is_ready()
+    latency=bot.latency
+    return {"online":ready,"gateway_latency_ms":round(latency*1000) if ready and math.isfinite(latency) else None,
+            "uptime_seconds":int(time.monotonic()-getattr(bot,"process_started",time.monotonic())),
+            "peak_ram_mb":round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,1)}
+
+def security_score(store,guild,now=None):
+    """Configuration checklist only, not a penetration test or guarantee."""
+    now=time.time() if now is None else now
+    cfg=store.config(guild.id)
+    p=guild.me.guild_permissions if guild.me else discord.Permissions.none()
+    enabled=cfg["security_enabled"]
+    last=store.one("SELECT MAX(created) AS at FROM community_backups WHERE guild=?",(guild.id,))
+    checks=[
+        ("Security enabled",20,enabled),
+        ("Anti-spam and media",15,cfg["antispam"] and cfg["anti_media"] and enabled),
+        ("Anti-scam",10,enabled and cfg["anti_scam"]),
+        ("Audit log access",10,p.view_audit_log),
+        ("Manage Messages",10,p.manage_messages),
+        ("Moderate Members",10,p.moderate_members),
+        ("Anti-nuke containment ready",10,enabled and cfg["anti_nuke_enforce"] and p.manage_roles and p.view_audit_log),
+        ("Backup within 48h",10,last["at"] is not None and 0<=now-last["at"]<=172800),
+        ("Recent account and voice alerts",5,enabled and cfg["anti_alt"] and cfg["anti_voice_spam"]),
+    ]
+    return {"score":sum(weight for _,weight,ok in checks if ok),"checks":[{"name":name,"weight":weight,"ok":bool(ok)} for name,weight,ok in checks]}
+
+def add_appeal(store,guild,user,case_id,reason,now=None):
+    now=time.time() if now is None else now
+    if not reason.strip(): raise ValueError("Provide a reason.")
+    with store.db:
+        case=store.db.execute("SELECT id FROM automod_incidents WHERE guild=? AND user=? AND id=? AND dismissed=0 AND at>?",(guild,user,case_id,now-30*86400)).fetchone()
+        if not case: raise ValueError("No matching active case for your account.")
+        if store.db.execute("SELECT 1 FROM security_appeals WHERE guild=? AND user=? AND case_id=?",(guild,user,case_id)).fetchone():
+            raise ValueError("An appeal for this case already exists.")
+        if store.db.execute("SELECT 1 FROM security_appeals WHERE guild=? AND user=? AND created>?",(guild,user,now-300)).fetchone():
+            raise ValueError("One appeal per five minutes.")
+        return store.db.execute("INSERT INTO security_appeals(guild,user,case_id,reason,created) VALUES(?,?,?,?,?)",(guild,user,case_id,reason,now)).lastrowid
+
 def owner(i): return i.guild is not None and i.user.id==i.guild.owner_id
 
 class SecurityPlus(commands.Cog):
@@ -185,6 +226,56 @@ class SecurityPlus(commands.Cog):
         new=after.channel.id if after.channel else None
         if self.bot.security.observe_voice(guild.id,member.id,old,new):
             await self.bot.security_alert(guild,"Possible voice spam",f"Member ID {member.id} • repeated voice connects/disconnects. Check connection problems before sanctioning.")
+
+    @app_commands.guild_only()
+    @app_commands.command(name="health",description="Owner: view bot connection, uptime and peak memory")
+    async def health(self,i:discord.Interaction):
+        if not owner(i): return await answer(i,"Server owner only.")
+        h=health_data(self.bot)
+        await answer(i,f"Gateway: {'connected' if h['online'] else 'not ready'}\nLatency: {h['gateway_latency_ms']} ms\nUptime: {h['uptime_seconds']} seconds\nPeak RAM: {h['peak_ram_mb']} MB")
+
+    @security.command(name="score",description="Review a configuration checklist scored out of 100")
+    async def score(self,i:discord.Interaction):
+        if not owner(i): return await answer(i,"Server owner only.")
+        data=security_score(self.bot.store,i.guild)
+        await answer(i,f"Security configuration score: {data['score']}/100\n"+"\n".join(f"{'✅' if c['ok'] else '⚠️'} {c['name']} ({c['weight']})" for c in data["checks"])+"\nChecklist only; not a guarantee of security.")
+
+    @app_commands.command(name="appeal",description="Privately appeal your own automatic moderation case")
+    async def appeal(self,i:discord.Interaction,case_id:app_commands.Range[int,1,2147483647],reason:app_commands.Range[str,5,500],server_id:str|None=None):
+        if i.user.bot: return await answer(i,"Human users only.")
+        if i.guild:
+            gid=i.guild.id
+        elif server_id and server_id.isascii() and server_id.isdecimal() and len(server_id)<=19 and int(server_id)<=9223372036854775807:
+            gid=int(server_id)
+        else: return await answer(i,"In DM, provide the server ID and your case ID.")
+        if not self.bot.get_guild(gid): return await answer(i,"No matching active case for your account.")
+        try: aid=add_appeal(self.bot.store,gid,i.user.id,case_id,reason)
+        except ValueError as exc: return await answer(i,str(exc))
+        await answer(i,f"Appeal #{aid} saved privately for owner review. No sanction changed.")
+
+    @security.command(name="appeals",description="Owner: review appeals and record a decision privately")
+    @app_commands.choices(decision=[app_commands.Choice(name=x,value=x) for x in ("accepted","rejected")])
+    async def appeals(self,i:discord.Interaction,appeal_id:int|None=None,decision:app_commands.Choice[str]|None=None):
+        if not owner(i): return await answer(i,"Server owner only.")
+        if appeal_id is None:
+            rows=self.bot.store.all("SELECT id,case_id,user FROM security_appeals WHERE guild=? AND decision='pending' ORDER BY id DESC LIMIT 20",(i.guild_id,))
+            return await answer(i,"\n".join(f"#{r['id']} • case {r['case_id']} • user {r['user']}" for r in rows) or "No pending appeals.")
+        row=self.bot.store.one("SELECT * FROM security_appeals WHERE guild=? AND id=?",(i.guild_id,appeal_id))
+        if not row: return await answer(i,"Appeal not found.")
+        if not decision: return await answer(i,f"Appeal #{appeal_id} • case {row['case_id']} • {row['decision']}\n{discord.utils.escape_markdown(row['reason'])}")
+        await i.response.defer(ephemeral=True)
+        async with self.bot.locks[("automod",i.guild_id,row["user"])]:
+            with self.bot.store.db:
+                n=self.bot.store.db.execute("UPDATE security_appeals SET decision=? WHERE guild=? AND id=? AND decision='pending'",(decision.value,i.guild_id,appeal_id)).rowcount
+                if n and decision.value=="accepted":
+                    self.bot.store.db.execute("UPDATE automod_incidents SET dismissed=1 WHERE guild=? AND id=? AND user=?",(i.guild_id,row["case_id"],row["user"]))
+        if not n: return await answer(i,"Appeal already decided.")
+        try:
+            target=i.guild.get_member(row["user"]) or await self.bot.fetch_user(row["user"])
+            await target.send(f"TOV4R • {i.guild.name}: appeal #{appeal_id} {decision.value}. Accepted appeals dismiss the warning; existing bans/timeouts are not automatically reversed.",allowed_mentions=discord.AllowedMentions.none())
+            status="Member notified."
+        except discord.HTTPException: status="Private notification unavailable."
+        await answer(i,f"Appeal {decision.value}. {status} Existing sanctions unchanged.")
 
     @security.command(name="panel",description="Show security settings privately")
     async def panel(self,i:discord.Interaction):
