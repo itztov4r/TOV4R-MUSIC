@@ -87,7 +87,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         c.delete.assert_awaited_once(); self.assertIsNone(self.s.one('SELECT * FROM rooms'))
     async def test_giveaway_finishes_once_with_distinct_winners(self):
         m=SimpleNamespace(edit=AsyncMock()); c=SimpleNamespace(fetch_message=AsyncMock(return_value=m))
-        g=SimpleNamespace(get_channel=lambda _:c,get_member=lambda uid:object(),id=1)
+        g=SimpleNamespace(get_channel=lambda _:c,get_member=lambda uid:SimpleNamespace(id=uid,bot=False,guild=SimpleNamespace(id=1),roles=[]),id=1)
         self.b.get_guild=lambda _:g; self.b.audit=AsyncMock()
         self.s.run("INSERT INTO giveaways(message,guild,channel,prize,ends,count) VALUES(7,1,8,'Prize',0,2)")
         for uid in range(3): self.s.run('INSERT INTO entries VALUES(7,?)',(uid,))
@@ -96,7 +96,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r['state'],'done'); self.assertEqual(len(set(winners)),2); m.edit.assert_awaited_once()
     async def test_giveaway_retries_same_draw_after_failed_delivery(self):
         m=SimpleNamespace(edit=AsyncMock()); c=SimpleNamespace(fetch_message=AsyncMock(side_effect=RuntimeError('offline')))
-        g=SimpleNamespace(get_channel=lambda _:c,get_member=lambda uid:object(),id=1)
+        g=SimpleNamespace(get_channel=lambda _:c,get_member=lambda uid:SimpleNamespace(id=uid,bot=False,guild=SimpleNamespace(id=1),roles=[]),id=1)
         self.b.get_guild=lambda _:g; self.b.audit=AsyncMock()
         self.s.run("INSERT INTO giveaways(message,guild,channel,prize,ends,count) VALUES(7,1,8,'Prize',0,1)")
         self.s.run('INSERT INTO entries VALUES(7,42)')

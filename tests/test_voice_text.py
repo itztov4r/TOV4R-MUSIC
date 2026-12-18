@@ -88,7 +88,7 @@ class TextVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ow.connect); self.assertFalse(ow.send_messages)
     async def test_unreject_preserves_other_overwrites(self):
         from unittest.mock import patch
-        target=SimpleNamespace(id=8,bot=False)
+        target=SimpleNamespace(id=8,bot=False,guild=self.ctx.guild)
         self.room.overwrites_for=lambda _:discord.PermissionOverwrite(connect=False,send_messages=False)
         with patch.object(commands.MemberConverter,'convert',AsyncMock(return_value=target)):
             await self.call('unreject','8')
