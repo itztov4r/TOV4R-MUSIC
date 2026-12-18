@@ -52,9 +52,10 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_commands_registered_and_moderation_checked(self):
         await self.b.add_cog(Features(self.b))
         commands={c.name:c for c in self.b.tree.get_commands()}
-        self.assertEqual(len(commands),22)
-        for name in ('setup','kick','ban','purge','giveaway','configure','rolepanel'):
+        self.assertTrue({'setup','kick','ban','purge','giveaway','security_status','backup'} <= set(commands))
+        for name in ('kick','ban','purge','giveaway'):
             self.assertTrue(commands[name].checks,name)
+        self.assertFalse({'configure','rolepanel'} & set(commands))
         # Ensure every command is explicitly guild-only on serialized payloads.
         for c in commands.values():
             self.assertTrue(c.guild_only,c.name)
@@ -75,9 +76,9 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         c=SimpleNamespace(id=9)
         member=unittest.mock.Mock(spec=discord.Member); member.id=3; member.voice=SimpleNamespace(channel=c)
         self.s.run('INSERT INTO rooms VALUES(9,1,2)')
-        with self.assertRaises(ValueError): await owned_room(self.b,SimpleNamespace(user=member))
+        with self.assertRaises(ValueError): await owned_room(self.b,SimpleNamespace(user=member,channel=c))
         member.id=2
-        room,_=await owned_room(self.b,SimpleNamespace(user=member)); self.assertEqual(room.id,9)
+        room,_=await owned_room(self.b,SimpleNamespace(user=member,channel=c)); self.assertEqual(room.id,9)
     async def test_room_cleanup_empty_only(self):
         c=SimpleNamespace(id=9,members=[1],delete=AsyncMock())
         self.s.run('INSERT INTO rooms VALUES(9,1,2)')

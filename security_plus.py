@@ -2,7 +2,10 @@
 import re
 import time
 import math
-import resource
+try:
+    import resource
+except ImportError:  # Windows local installations do not provide resource.
+    resource=None
 import unicodedata
 from datetime import timedelta
 import discord
@@ -66,7 +69,7 @@ async def ghost_alert(bot,before,after=None):
     new=explicit_mentions(after) if after is not None else set()
     if not old-new: return
     # Alert only: moderators can delete someone else's message; do not infer intent.
-    key=("ghost",guild.id,author.id)
+    key=(guild.id,"ghost",author.id)
     now=time.monotonic()
     if now-bot.security.alerted.get(key,float("-inf"))<60: return
     bot.security.alerted[key]=now
@@ -161,7 +164,7 @@ def health_data(bot):
     latency=bot.latency
     return {"online":ready,"gateway_latency_ms":round(latency*1000) if ready and math.isfinite(latency) else None,
             "uptime_seconds":int(time.monotonic()-getattr(bot,"process_started",time.monotonic())),
-            "peak_ram_mb":round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,1)}
+            "peak_ram_mb":round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,1) if resource else None}
 
 def security_score(store,guild,now=None):
     """Configuration checklist only, not a penetration test or guarantee."""

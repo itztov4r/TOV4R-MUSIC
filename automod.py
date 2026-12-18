@@ -346,7 +346,7 @@ class AutoMod:
                 return True
             except discord.HTTPException:
                 result = "تعذّر الحذف، راجع القناة"
-            key = ("scam", guild.id, member.id)
+            key = (guild.id, "scam", member.id)
             if self.bot.security.alerted.get(key, float("-inf")) + 60 <= time.monotonic():
                 self.bot.security.alerted[key] = time.monotonic()
                 detail = f"@{discord.utils.escape_markdown(member.name)} · {message.channel.mention} · {result}"

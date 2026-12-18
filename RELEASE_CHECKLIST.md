@@ -1,15 +1,18 @@
-# TOV4R V5.0 — release gate
+# TOV4R V1.0 — Checklist de recette
 
-Release candidate, not a completed public launch.
+Gel des fonctionnalités. Ne pas réinitialiser les données de production.
 
-- [ ] Latest GitHub Actions workflow passes on the reconciled branch.
-- [ ] Validate live Discord global commands, /dev badges and /native_automod preview in a test server.
-- [ ] Create one temporary TAB, verify the panel in that room's chat, verify a non-owner cannot edit it, and confirm empty-room cleanup.
-- [ ] Verify OAuth login, authorized server filtering, module toggles and unauthorized AI-setting rejection in a test server.
-- [ ] Verify existing private support DM setup is preserved.
-- [ ] Check optional /ai only after explicit owner enablement and provider configuration. Public AI conversation and voice AI are not shipped in this candidate.
-- [ ] Operator approves privacy notice and terms, provides a verified contact, and confirms actual data retention and deletion processes.
-- [ ] Confirm Railway volume and variables remain intact; deploy only to the existing service after checks. Verify deployment SUCCESS, gateway logs and public status.
-- [ ] Verify live functionality and label only verified features as released. Keep voice AI out of public claims until consent, safety, and end-to-end audio tests are implemented.
+- [x] Dernière version avant ce lot: déploiement Railway SUCCESS (18 décembre 2026).
+- [x] Suites AutoMod et Server Manager de cette version réussies (incluant AI et Ticket V8).
+- [x] Service de production identifié; volume /app/data de 500 MB monté.
+- [ ] Suite intégrale des tests sur ce commit de finalisation.
+- [ ] Déploiement SUCCESS du commit de finalisation.
+- [ ] Connexion gateway et /health confirmées directement dans Discord.
+- [ ] Recette en serveur de test: commandes propriétaire, refus non-propriétaire, report/appeal, ticket, voice, notifications et sauvegarde.
+- [ ] Dashboard: connexion réelle, lecture du score et enregistrement des réglages sans modification non autorisée.
+- [ ] Vérifier sauvegarde cohérente du volume; ne pas confondre backup de structure et backup de la base.
+- [ ] Valider disponibilité/veille et budget d'hébergement. La veille est activée dans le service Railway observé.
+- [ ] Monitoring externe et alertes hors ligne si nécessaires; aucune configuration externe confirmée.
+- [ ] Avant diffusion publique: revue confidentialité, conditions, contact de support et droits de suppression des données.
 
-Rollback: restore the last known good production commit/service deployment if startup fails. Do not delete the data volume or reset credentials.
+Rollback: revenir au dernier déploiement connu fonctionnel sans supprimer le volume ni remplacer les secrets. Aucun test destructif sur le serveur de production.

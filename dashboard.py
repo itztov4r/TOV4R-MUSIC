@@ -55,7 +55,10 @@ async def start_dashboard(bot):
         import discord
         gid=int(request.match_info['guild']); g=bot.get_guild(gid)
         if not g: raise web.HTTPNotFound()
-        changes=validate_config(await request.json())
+        data=await request.json()
+        if not isinstance(data,dict) or 'automod_ban_start' in data:
+            raise ValueError('Internal moderation timestamps cannot be edited.')
+        changes=validate_config(data)
         for k,v in changes.items():
             if not v: continue
             if k in ('support_role','autorole'):
