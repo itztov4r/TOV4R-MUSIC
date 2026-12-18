@@ -45,9 +45,14 @@ class TextVoiceTests(unittest.IsolatedAsyncioTestCase):
     async def test_help_without_voice(self):
         self.author.voice=None; await self.call('help'); self.ctx.send.assert_awaited_once()
     async def test_on_message_routes_prefix_without_xp(self):
-        member=Mock(spec=discord.Member);member.bot=False;member.guild_permissions=SimpleNamespace(manage_messages=True)
+        member=Mock(spec=discord.Member);member.bot=False;member.id=2;member.guild_permissions=SimpleNamespace(manage_messages=True)
         self.bot.process_commands=AsyncMock()
-        message=SimpleNamespace(guild=SimpleNamespace(id=1),author=member,content='.v lock')
+        self.bot.automod.handle=AsyncMock(return_value=False)
+        self.bot.l3=SimpleNamespace(count=Mock())
+        message=SimpleNamespace(guild=SimpleNamespace(id=1,owner_id=2),author=member,content='.v lock',channel=self.room)
+        await self.bot.on_message(message)
+        self.bot.process_commands.assert_awaited_once_with(message)
+        member.id=3
         await self.bot.on_message(message)
         self.bot.process_commands.assert_awaited_once_with(message)
         self.assertEqual(self.s.all('SELECT * FROM xp'),[])
@@ -83,7 +88,7 @@ class TextVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ow.connect); self.assertFalse(ow.send_messages)
     async def test_unreject_preserves_other_overwrites(self):
         from unittest.mock import patch
-        target=SimpleNamespace(id=8,bot=False)
+        target=SimpleNamespace(id=8,bot=False,guild=self.ctx.guild)
         self.room.overwrites_for=lambda _:discord.PermissionOverwrite(connect=False,send_messages=False)
         with patch.object(commands.MemberConverter,'convert',AsyncMock(return_value=target)):
             await self.call('unreject','8')
