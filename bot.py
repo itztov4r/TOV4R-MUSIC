@@ -28,6 +28,7 @@ from localization import tr
 from unified_setup import provision_all
 from automod import AutoMod, AutoModCommands, RETENTION
 from verification_gate import active as gate_active, admitted, gate_channel, public_access
+from audit_labels import username, channel_name, private_ticket_logs
 
 load_dotenv()
 log = logging.getLogger('tov4r')
@@ -204,9 +205,14 @@ class Community(commands.Bot):
             self._guard_status = status
     async def audit(self,guild,kind,detail):
         self.store.event(guild.id,kind,detail)
-        c=guild.get_channel(self.store.config(guild.id)['logs_channel'])
-        if isinstance(c,discord.TextChannel):
-            try: await c.send(embed=embed(kind,detail[:3900]))
+        cfg=self.store.config(guild.id)
+        ticket_destination=cfg.get('ticket_logs_channel',0) if kind.startswith('Ticket ') else 0
+        c=guild.get_channel(ticket_destination or cfg['logs_channel'])
+        if ticket_destination and not private_ticket_logs(self,guild,c):
+            log.warning('Private ticket destination unavailable or unsafe in guild %s',guild.id)
+            return
+        if isinstance(c,discord.TextChannel) and not public_access(self,guild,c):
+            try: await c.send(embed=embed(kind,detail[:3900]),allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException: log.warning('Cannot send log to guild %s',guild.id)
     async def security_alert(self,guild,kind,detail):
         self.store.event(guild.id,'Security '+kind,detail)
@@ -253,11 +259,36 @@ class Community(commands.Bot):
         guild=entry.guild
         cfg=self.store.config(guild.id)
         actor=entry.user_id
-        if not cfg['security_enabled'] or not actor or actor in (self.user.id,guild.owner_id): return
         # Ignore delayed/replayed audit entries rather than sanctioning stale actions.
         age=(discord.utils.utcnow()-entry.created_at).total_seconds()
         if not -5<=age<=60: return
         action=entry.action.name
+        # Audit records identify the executor, not a particular cached deleted message.
+        # Self-deletions do not have a Discord moderation audit record.
+        executor=username(getattr(entry,'user',None) or getattr(guild,'get_member',lambda _:None)(actor) or getattr(self,'get_user',lambda _:None)(actor)) if actor else 'Unknown user'
+        target=username(getattr(entry,'target',None))
+        extra=getattr(entry,'extra',None)
+        try:
+            if action in ('message_delete','message_bulk_delete'):
+                destination=getattr(extra,'channel',None)
+                if action=='message_bulk_delete' and destination is None:
+                    destination=getattr(entry,'target',None)
+                count=getattr(extra,'count',None)
+                details=f'Executor: {executor}\nChannel: {channel_name(destination)}'
+                if action=='message_delete': details+=f'\nMessage author: {target}'
+                if count is not None: details+=f'\nAudit count: {count}'
+                ticket=destination and getattr(destination,'id',None) and self.store.one('SELECT channel FROM tickets WHERE guild=? AND channel=?',(guild.id,destination.id))
+                await self.audit(guild,'Ticket moderation message deletion' if ticket else 'Moderation message deletion',details)
+            elif action=='member_update' and actor!=self.user.id:
+                before=getattr(entry.before,'timed_out_until',None)
+                after=getattr(entry.after,'timed_out_until',None)
+                if before!=after:
+                    await self.audit(guild,'Timeout applied' if after else 'Timeout removed',f'Member: {target}\nModerator: {executor}')
+            elif action in ('kick','ban','unban') and actor!=self.user.id:
+                await self.audit(guild,action.title(),f'Member: {target}\nModerator: {executor}')
+        except Exception:
+            log.exception('Readable audit log delivery failed in guild %s',guild.id)
+        if not cfg['security_enabled'] or not actor or actor in (self.user.id,guild.owner_id): return
         categories={
             'channel_delete':'destructive','role_delete':'destructive','webhook_delete':'destructive',
             'ban':'moderation','kick':'moderation',
@@ -275,7 +306,7 @@ class Community(commands.Bot):
         if kind in ('destructive','moderation') and cfg['anti_nuke_enforce']:
             async with self.locks[('anti-nuke',guild.id,actor)]:
                 outcome=await self.contain_security_actor(guild,actor)
-        await self.security_alert(guild,'Anti-Nuke '+kind,f'Audit actor ID: {actor}. Action: {action}. {outcome}')
+        await self.security_alert(guild,'Anti-Nuke '+kind,f'Audit actor: {executor}. Action: {action}. {outcome}')
 
     async def on_member_join(self,member):
         cfg=self.store.config(member.guild.id)
@@ -322,9 +353,9 @@ class Community(commands.Bot):
                     e.set_image(url=None)
                     await c.send(embed=e)
             except discord.HTTPException: log.exception('Welcome failed')
-        await self.audit(member.guild,'Member joined',f'{member} • {member.id}')
+        await self.audit(member.guild,'Member joined',username(member))
     async def on_member_remove(self,member):
-        await self.audit(member.guild,'Member left',f'{member} • {member.id}')
+        await self.audit(member.guild,'Member left',username(member))
         self.store.run('DELETE FROM community_birthdays WHERE guild=? AND user=?',(member.guild.id,member.id))
         self.store.run('DELETE FROM verification_migration WHERE guild=? AND user=?',(member.guild.id,member.id))
         cfg=self.store.config(member.guild.id)
@@ -485,7 +516,8 @@ class Community(commands.Bot):
         if message.guild and not message.author.bot:
             from security_plus import ghost_alert
             await ghost_alert(self,message)
-            await self.audit(message.guild,'Message deleted',f'User {message.author.id} • Channel {message.channel.id}')
+            ticket=self.store.one('SELECT channel FROM tickets WHERE guild=? AND channel=?',(message.guild.id,message.channel.id))
+            await self.audit(message.guild,'Ticket message deleted' if ticket else 'Message deleted',f'Message author: {username(message.author)}\nChannel: {channel_name(message.channel)}\nDeleted by: not confirmed (see moderation audit entry if available)')
     async def on_message_edit(self,before,after):
         if after.guild and isinstance(after.author,discord.Member) and not after.author.bot and before.content != after.content:
             from security_plus import ghost_alert
@@ -545,7 +577,7 @@ class Community(commands.Bot):
                                                    allowed_mentions=discord.AllowedMentions.none())
                         except discord.HTTPException:
                             log.warning('Voice room %s created, but its chat panel could not be delivered',channel.id,exc_info=True)
-                        await self.audit(member.guild,'Voice created',f'{channel.name} • Owner {member.id}')
+                        await self.audit(member.guild,'Voice created',f'{channel_name(channel)} • Owner {username(member)}')
                     except discord.HTTPException:
                         log.exception('Voice creation failed')
                         if channel and not channel.members:
@@ -586,7 +618,7 @@ class Community(commands.Bot):
                 self.store.run('UPDATE ticket_deletions SET due=? WHERE channel=?',(time.time()+60,channel_id))
                 return
             self.store.run('DELETE FROM ticket_deletions WHERE channel=?',(channel_id,))
-            await self.audit(g,'Ticket deleted',f'Ticket ID: {channel_id} • staff transcript available for 7 days if saved.')
+            await self.audit(g,'Ticket deleted',f'Ticket reference: {channel_id} • Owner: {username(g.get_member(row["owner"]) or self.get_user(row["owner"]))} • Transcript available to authorized staff for 7 days if saved.')
 
     @tasks.loop(seconds=60)
     async def voice_activity(self):
@@ -857,10 +889,10 @@ class TicketPanel(ErrorView):
             e=embed(f'🎫 {t(kind)} • TOV4R',t('ticket_body',member=i.user.mention))
             e.add_field(name=t('status'),value=t('waiting'))
             e.add_field(name=t('ticket_id'),value=str(c.id))
-            e.add_field(name='Staff controls',value='/ticket_control · /ticket_add · /ticket_remove · /ticket_rename · /ticket_priority',inline=False)
+            e.add_field(name='Staff controls',value='/ticket_setup · /ticket_logs · /ticket_control · /ticket_add · /ticket_remove · /ticket_rename · /ticket_priority',inline=False)
             await c.send(embed=e,view=CloseTicket(self.bot,i.guild_id))
             await reply(i,t('ticket_ready',channel=c.mention))
-            await self.bot.audit(i.guild,'Ticket opened',f'{c.id} • {kind} • {i.user.id}')
+            await self.bot.audit(i.guild,'Ticket opened',f'Ticket: {c.mention}\nType: {kind}\nOpened by: {username(i.user)}')
 
 class CloseTicket(ErrorView):
     def __init__(self,bot,guild_id=None):
@@ -882,7 +914,7 @@ class CloseTicket(ErrorView):
                 return await reply(i,f'Ticket already claimed by <@{claimant}>.')
             if claimant!=i.user.id: return await reply(i,f'Ticket already claimed by <@{claimant}>.')
             await i.channel.send(embed=embed('🙋 '+tr(self.bot,i.guild_id,'ticket_claimed'),tr(self.bot,i.guild_id,'claimed_by',id=claimant)))
-            await self.bot.audit(i.guild,'Ticket claimed',f'{i.channel_id} • {claimant}')
+            await self.bot.audit(i.guild,'Ticket claimed',f'Ticket: {i.channel.mention}\nClaimed by: {username(i.user)}')
             await reply(i,tr(self.bot,i.guild_id,'ticket_claimed')+' ✅')
 
     @discord.ui.button(label='🔒 Close ticket',custom_id='ticket:close',style=discord.ButtonStyle.secondary)
@@ -897,6 +929,7 @@ class CloseTicket(ErrorView):
             from ticket_premium import TicketReopen
             self.bot.store.queue_ticket_close(i.guild_id,i.channel_id,time.time()+10)
             await i.channel.send(embed=embed('🔒 '+tr(self.bot,i.guild_id,'ticket_closed'),tr(self.bot,i.guild_id,'closed_body')),view=TicketReopen(self.bot))
+            await self.bot.audit(i.guild,'Ticket closed',f'Ticket: {i.channel.mention}\nClosed by: {username(i.user)}')
             await reply(i,tr(self.bot,i.guild_id,'ticket_closed')+' ✅')
         await asyncio.sleep(10)
         await self.bot.delete_closed_ticket(i.guild_id,i.channel_id)
@@ -999,7 +1032,7 @@ class Features(commands.Cog):
             if voice_xp is not None or levels is not None:
                 self.bot.voice_previous={k for k in self.bot.voice_previous if k[0]!=i.guild_id}
             result=await provision_all(self.bot,i.guild,self.bot.store.config(i.guild_id)['server_type'],voice_panel_factory=VoicePanel,ticket_panel_factory=TicketPanel,embed_factory=embed,security=security)
-            await self.bot.audit(i.guild,'Unified setup',f'By {i.user.id}')
+            await self.bot.audit(i.guild,'Unified setup',f'By {username(i.user)}')
         await reply(i,'✅ Setup complete • Roles: '+str(len(result['roles_new']))+' new • Channels: '+str(len(result['channels_new']))+' new • Voice, tickets, welcome, verification, roles and private logs configured. No existing channels deleted or staff permissions changed. '+(' '.join(result['warnings'])))
 
     @app_commands.guild_only()
@@ -1196,7 +1229,7 @@ class Features(commands.Cog):
         self.target(i,member)
         self.bot.store.run('INSERT INTO warnings(guild,user,moderator,reason,at) VALUES(?,?,?,?,?)',(i.guild_id,member.id,i.user.id,reason,time.time()))
         await i.response.defer(ephemeral=True)
-        await self.bot.audit(i.guild,'Warning',f'{member.id} • by {i.user.id}: {reason}')
+        await self.bot.audit(i.guild,'Warning',f'Member: {username(member)} • Moderator: {username(i.user)} • Reason: {reason}')
         await reply(i,'Warning recorded ✅')
     @app_commands.guild_only()
     @app_commands.command(description='Read the last 15 warnings for a member')
@@ -1210,43 +1243,49 @@ class Features(commands.Cog):
     async def timeout(self,i:discord.Interaction,member:discord.Member,minutes:app_commands.Range[int,1,40320],reason:app_commands.Range[str,1,500]='Moderation'):
         self.target(i,member); await i.response.defer(ephemeral=True)
         await member.timeout(timedelta(minutes=minutes),reason=f'{i.user.id}: {reason}')
-        await self.bot.audit(i.guild,'Timeout',f'{member.id} • {minutes} min • {reason}')
+        await self.bot.audit(i.guild,'Timeout',f'Member: {username(member)} • Moderator: {username(i.user)} • Duration: {minutes} min • Reason: {reason}')
         await reply(i,'Timeout applied ✅')
     @app_commands.guild_only()
     @app_commands.command(description='Remove a timeout')
     @app_commands.checks.has_permissions(moderate_members=True)
     async def untimeout(self,i:discord.Interaction,member:discord.Member):
         self.target(i,member); await i.response.defer(ephemeral=True)
-        await member.timeout(None,reason=f'{i.user.id}: remove timeout'); await reply(i,'Timeout removed ✅')
+        await member.timeout(None,reason=f'{i.user.id}: remove timeout')
+        await self.bot.audit(i.guild,'Timeout removed',f'Member: {username(member)} • Moderator: {username(i.user)}')
+        await reply(i,'Timeout removed ✅')
     @app_commands.guild_only()
     @app_commands.command(description='Kick a member')
     @app_commands.checks.has_permissions(kick_members=True)
     async def kick(self,i:discord.Interaction,member:discord.Member,reason:app_commands.Range[str,1,500]):
         self.target(i,member); await i.response.defer(ephemeral=True)
         await member.kick(reason=f'{i.user.id}: {reason}')
-        await self.bot.audit(i.guild,'Kick',f'{member.id} • {reason}'); await reply(i,'Member kicked.')
+        await self.bot.audit(i.guild,'Kick',f'Member: {username(member)} • Moderator: {username(i.user)} • Reason: {reason}'); await reply(i,'Member kicked.')
     @app_commands.guild_only()
     @app_commands.command(description='Ban a member; preserves message history')
     @app_commands.checks.has_permissions(ban_members=True)
     async def ban(self,i:discord.Interaction,member:discord.Member,reason:app_commands.Range[str,1,500]):
         self.target(i,member); await i.response.defer(ephemeral=True)
         await member.ban(reason=f'{i.user.id}: {reason}',delete_message_seconds=0)
-        await self.bot.audit(i.guild,'Ban',f'{member.id} • {reason}'); await reply(i,'Member banned.')
+        await self.bot.audit(i.guild,'Ban',f'Member: {username(member)} • Moderator: {username(i.user)} • Reason: {reason}'); await reply(i,'Member banned.')
     @app_commands.guild_only()
     @app_commands.command(description='Unban by Discord user ID')
     @app_commands.checks.has_permissions(ban_members=True)
     async def unban(self,i:discord.Interaction,user_id:str):
         if not user_id.isdecimal(): raise ValueError('Valid user ID required.')
         await i.response.defer(ephemeral=True)
+        user=self.bot.get_user(int(user_id))
+        if user is None:
+            try: user=await self.bot.fetch_user(int(user_id))
+            except discord.HTTPException: pass
         await i.guild.unban(discord.Object(id=int(user_id)),reason=f'{i.user.id}: unban')
-        await self.bot.audit(i.guild,'Unban',user_id); await reply(i,'Unbanned ✅')
+        await self.bot.audit(i.guild,'Unban',f'Member: {username(user)} • Moderator: {username(i.user)}'); await reply(i,'Unbanned ✅')
     @app_commands.guild_only()
     @app_commands.command(description='Remove 1–100 recent messages from this channel')
     @app_commands.checks.has_permissions(manage_messages=True)
     async def purge(self,i:discord.Interaction,count:app_commands.Range[int,1,100]):
         await i.response.defer(ephemeral=True)
         removed=await i.channel.purge(limit=count)
-        await self.bot.audit(i.guild,'Purge',f'{len(removed)} messages • channel {i.channel_id} • by {i.user.id}')
+        await self.bot.audit(i.guild,'Purge',f'Messages: {len(removed)} • Channel: {channel_name(i.channel)} • Moderator: {username(i.user)}')
         await reply(i,f'{len(removed)} messages removed.')
     @app_commands.guild_only()
     @app_commands.command(description='Start a timed giveaway with persistent participation buttons')

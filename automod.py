@@ -11,6 +11,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from verification_gate import public_access
+from audit_labels import username
 from security_plus import profile_limits, media_reason, insult_reason, lockdown_active, notify_warning_removed
 
 log=logging.getLogger("tov4r.automod")
@@ -415,7 +416,7 @@ class AutoMod:
                             safe=False; break
                 if safe:
                     try:
-                        await channel.send(embed=discord.Embed(title=f"TOV4R • AutoMod #{iid}",description=f"Member ID: {member.id}\nReason: {reason}\nRecent incidents: {count}\nPolicy strikes: {strikes}/3\nAction: {action}",colour=0xef3340),allowed_mentions=discord.AllowedMentions.none())
+                        await channel.send(embed=discord.Embed(title=f"TOV4R • AutoMod #{iid}",description=f"Member: {username(member)}\nReason: {reason}\nRecent incidents: {count}\nPolicy strikes: {strikes}/3\nAction: {action}",colour=0xef3340),allowed_mentions=discord.AllowedMentions.none())
                     except discord.HTTPException: pass
             return True
 

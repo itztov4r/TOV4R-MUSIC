@@ -6,6 +6,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from verification_gate import admitted
+from audit_labels import username, private_ticket_logs
 
 def staff(member, cfg):
     return member.guild_permissions.manage_guild or any(r.id==cfg['support_role'] and not r.is_default() for r in member.roles)
@@ -34,6 +35,7 @@ class TicketReopen(discord.ui.View):
         async with self.bot.locks[('close',i.channel_id)]:
             if not self.bot.store.reopen_ticket(i.guild_id,i.channel_id,time.time()):
                 return await reply(i,"Reopen unavailable: countdown elapsed or another ticket is open.")
+            await self.bot.audit(i.guild, "Ticket reopened", f"Ticket #{i.channel_id} • Reopened by {username(i.user)}")
             await reply(i,"Ticket reopened ✅")
             try:
                 await i.message.edit(content="Ticket reopened ✅",embed=None,view=None)
@@ -118,6 +120,26 @@ class TicketPremium(commands.Cog):
             await reply(i,"Ticket settings saved.\nStaff: "+role.name+"\nCategory: "+cat.name+
                         "\nExisting ticket panel can now be tested. No existing channels or roles were edited."+
                         ("" if cfg['tickets_enabled'] else "\nNew tickets are disabled in the existing configuration."))
+
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.command(description="Owner: configure a separate private ticket audit channel")
+    @app_commands.describe(channel="Staff-only ticket log channel; omit to view current settings")
+    async def ticket_logs(self,i:discord.Interaction,channel:discord.TextChannel|None=None):
+        guild=i.guild
+        if guild is None or i.user.id!=guild.owner_id:
+            return await reply(i,"Server owner only.")
+        if channel is None:
+            current=guild.get_channel(self.bot.store.config(guild.id)['ticket_logs_channel'])
+            return await reply(i,"Ticket logs: "+(current.mention if private_ticket_logs(self.bot,guild,current) else "Not configured or no longer safe."))
+        if not private_ticket_logs(self.bot,guild,channel):
+            return await reply(i,"Choose a staff-only text channel separate from general/security logs and tickets. @everyone must be denied View Channel and the bot needs View Channel, Send Messages and Embed Links. No changes made.")
+        await i.response.defer(ephemeral=True)
+        # Confirm actual delivery before changing the stored destination.
+        await channel.send(embed=discord.Embed(title="Ticket logs connected",description=f"Configured by {username(i.user)}. Only ticket events are routed here.",colour=0xef3340),allowed_mentions=discord.AllowedMentions.none())
+        self.bot.store.update(guild.id,{'ticket_logs_channel':channel.id})
+        self.bot.store.event(guild.id,"Ticket logs configured",f"Configured by {username(i.user)}.")
+        await reply(i,"Ticket logs saved: "+channel.mention+". Other logs and channel permissions are unchanged.")
 
     @app_commands.guild_only()
     @app_commands.command(description="Staff: add a guest to a support or partnership ticket")

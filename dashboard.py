@@ -66,9 +66,12 @@ async def start_dashboard(bot):
                 if not r: raise ValueError(k+': role not found in server')
                 if k=='autorole' and (not safe_role(r,g) or reserved_staff_role(bot,g,r) or tracked_reward(bot,g.id,r.id)): raise ValueError('Unsafe auto-role')
                 if k=='support_role' and (tracked_reward(bot,g.id,r.id) or bot.store.one("SELECT 1 FROM template_items WHERE guild=? AND template IN ('__verification__','__verification_gate__') AND kind='role' AND discord_id=?",(g.id,r.id))): raise ValueError('Reserved role')
-            elif k in ('voice_category','ticket_category','welcome_channel','logs_channel','voice_creator'):
+            elif k in ('voice_category','ticket_category','welcome_channel','logs_channel','ticket_logs_channel','voice_creator'):
                 expected=discord.CategoryChannel if k.endswith('category') else discord.VoiceChannel if k=='voice_creator' else discord.TextChannel
                 if not isinstance(g.get_channel(v),expected): raise ValueError(k+': invalid channel type')
+                if k=='ticket_logs_channel':
+                    from audit_labels import private_ticket_logs
+                    if not private_ticket_logs(bot,g,g.get_channel(v)): raise ValueError('Choose a separate staff-only ticket logs channel')
         bot.store.update(gid,changes)
         await bot.audit(g,'Dashboard configuration','Settings saved by dashboard owner.')
         return web.json_response({'ok':True})
