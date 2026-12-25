@@ -875,6 +875,40 @@ class L3Community(commands.Cog):
             target = getattr(entry.target, "name", None) or "راجع سجل الإدارة"
             await self.bot.security_alert(entry.guild, "صلاحيات حساسة", f"المنفّذ {actor} · الهدف {target} · {', '.join(risks)}")
 
+    async def game_choices(self, guild):
+        """Install the fixed L3 game picker once, without changing the general roles menu."""
+        from community_premium import MultiRoleView, basic_role, paused
+        if guild.id != L3_ID or self.get("game_picker_v1") or paused(self.bot, guild.id):
+            return
+        channel = guild.get_channel(1575859782395363338)
+        if not channel or channel.name != "⚡・roles":
+            return
+        names = ("ඞ・Among Us", "🔥・Free Fire", "🎯・Valorant", "💣・CS2", "⛏️・Minecraft")
+        data = []
+        for name in names:
+            matches = [r for r in guild.roles if r.name == name]
+            if len(matches) != 1 or matches[0].permissions.value or not basic_role(self.bot, guild, matches[0]):
+                log.warning("L3 picker unavailable for %s", name)
+                return
+            data.append((matches[0].id, name))
+        title = "🎮・L3CHRAN | Game Roles"
+        msg = None
+        async for post in channel.history(limit=100):
+            if post.author.id == self.bot.user.id and post.embeds and post.embeds[0].title == title:
+                msg = post
+                break
+        view = MultiRoleView(self.bot, data)
+        embed = discord.Embed(title=title, colour=0xe63a52,
+            description="اختار لعبة ولا كثر من اللائحة. باش تحيد رول، اختار نفس اللعبة مرة أخرى.\n\n"
+                        "Choisis un ou plusieurs jeux. Sélectionne à nouveau un jeu pour retirer son rôle.")
+        if msg is None:
+            msg = await channel.send(embed=embed, view=view, silent=True)
+        else:
+            await msg.edit(embed=embed, view=view)
+        self.store.run("INSERT OR REPLACE INTO community_role_menus (message,guild,roles) VALUES(?,?,?)",
+                       (msg.id,guild.id,json.dumps(data)))
+        self.put("game_picker_v1", msg.id)
+
     async def setup_rooms(self, guild):
         if self.get("installed"):
             return
@@ -1188,6 +1222,11 @@ class L3Community(commands.Cog):
                     await self.health(guild,datetime.now(PARIS))
                 except Exception:
                     log.exception("L3 health check failed")
+                if not self.get("frozen",{}):
+                    try:
+                        await self.game_choices(guild)
+                    except Exception:
+                        log.exception("L3 game picker setup failed")
                 await self.setup_rooms(guild)
                 await self.announce_v4(guild)
                 now = datetime.now(PARIS)
