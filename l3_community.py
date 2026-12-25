@@ -239,6 +239,7 @@ class L3Community(commands.Cog):
         self.init_social()
         if self.get("game_buttons_v2"):
             self.bot.add_view(GameButtons(self, self.get("game_buttons_v2")), message_id=self.get("game_picker_v1"))
+        self.room_lock = asyncio.Lock()
         self.tick.start()
 
     def cog_unload(self):
@@ -888,6 +889,11 @@ class L3Community(commands.Cog):
     async def on_voice_state_update(self, member, before, after):
         if after.channel and before.channel != after.channel:
             self.count(member, after.channel, "voice")
+            if member.guild.id == L3_ID and getattr(after.channel.category, "name", "") == "🎮・GAMES" and not member.bot:
+                try:
+                    await self.game_rooms(member.guild)
+                except Exception:
+                    log.exception("L3 voice overflow failed")
 
     @commands.Cog.listener()
     async def on_audit_log_entry_create(self, entry):
@@ -906,6 +912,82 @@ class L3Community(commands.Cog):
             actor = getattr(entry.user, "name", None) or "غير متاح"
             target = getattr(entry.target, "name", None) or "راجع سجل الإدارة"
             await self.bot.security_alert(entry.guild, "صلاحيات حساسة", f"المنفّذ {actor} · الهدف {target} · {', '.join(risks)}")
+
+    async def game_rooms(self, guild):
+        from community_premium import paused
+        if guild.id != L3_ID or guild.unavailable or self.get("frozen", {}) or paused(self.bot, L3_ID):
+            return
+        async with self.room_lock:
+            cats = [c for c in guild.categories if c.name == "🎮・GAMES"]
+            if len(cats) != 1:
+                return
+            cat = cats[0]
+            plan = (("ඞ・Among Us", 2, 15), ("🔥・Free Fire", 2, 4), ("🎯・Valorant", 1, 5),
+                    ("💣・CS2", 1, 5), ("⛏️・Minecraft", 1, 0))
+            now = time.time()
+            for title, count, cap in plan:
+                names = [f"{title} {n+1}" if count > 1 else title for n in range(count)]
+                base = [v for v in cat.voice_channels if v.name in names]
+                if sorted(v.name for v in base) != sorted(names):
+                    continue
+                if not all(public_access(self.bot, guild, v) for v in base):
+                    continue
+                for v in base:
+                    key = f"voice_limit_{v.id}"
+                    if not self.get(key):
+                        if not v.user_limit and cap and len(v.members) <= cap:
+                            await v.edit(user_limit=cap, reason="L3 game party size")
+                        self.put(key, True)
+                key = "overflow_" + title
+                tracked = self.get(key, {})
+                extras = []
+                for sid, record in list(tracked.items()):
+                    room = guild.get_channel(int(sid))
+                    if room is None and now - record["created"] < 60:
+                        return
+                    if not room or room.category_id != cat.id or room.name != record["name"]:
+                        tracked.pop(sid)
+                        self.put(key, tracked)
+                    else:
+                        extras.append(room)
+                free = [v for v in base + extras if not v.members]
+                # Always keep one spare lobby, with at most three overflow rooms per game.
+                if not free and len(extras) < 3 and all(any(not m.bot for m in v.members) for v in base + extras):
+                    used = {v.name for v in cat.voice_channels}
+                    label = next((f"{title} {n}" for n in range(count+1, count+5) if f"{title} {n}" not in used), None)
+                    if label:
+                        new = await guild.create_voice_channel(label, category=cat, overwrites=base[0].overwrites,
+                            user_limit=base[0].user_limit or cap, reason="L3 extra game lobby")
+                        tracked[str(new.id)] = {"name":label,"created":now}
+                        self.put(key, tracked)
+                for room in extras:
+                    sid = str(room.id)
+                    record = tracked[sid]
+                    if room.members or len(free) < 2:
+                        if record.pop("idle", None) is not None:
+                            self.put(key, tracked)
+                    elif "idle" not in record:
+                        record["idle"] = now
+                        self.put(key, tracked)
+                    elif now-record["idle"] >= 120 and not room.members and any(v.id != room.id and not v.members for v in free):
+                        await room.delete(reason="L3 empty extra game lobby")
+                        free.remove(room)
+                        tracked.pop(sid)
+                        self.put(key, tracked)
+
+    async def voice_lounges(self, guild):
+        if guild.id != L3_ID or self.get("lounges_v1"):
+            return
+        bases = [v for v in guild.voice_channels if v.name == "🌍・Earth" and v.category and v.category.name == "🔊・TOV4R • VOICE"]
+        if len(bases) != 1 or not public_access(self.bot, guild, bases[0]):
+            return
+        base = bases[0]
+        for name, cap in (("👥・Duo",2),("🔺・Trio",3),("🎮・Squad",4),("🎬・Movie Night",0),("🎧・Music Lounge",0),("💤・AFK",0)):
+            if not any(v.name == name for v in guild.voice_channels) and not self.get("lounge_"+name):
+                room = await guild.create_voice_channel(name,category=base.category,overwrites=base.overwrites,
+                    user_limit=cap,reason="L3 community voice lounges")
+                self.put("lounge_"+name,room.id)
+        self.put("lounges_v1",True)
 
     async def game_choices(self, guild):
         """Install the fixed L3 game picker once, without changing the general roles menu."""
@@ -1261,6 +1343,12 @@ class L3Community(commands.Cog):
                         await self.game_choices(guild)
                     except Exception:
                         log.exception("L3 game picker setup failed")
+                if not self.get("frozen",{}):
+                    try:
+                        await self.game_rooms(guild)
+                        await self.voice_lounges(guild)
+                    except Exception:
+                        log.exception("L3 voice setup failed")
                 await self.setup_rooms(guild)
                 await self.announce_v4(guild)
                 now = datetime.now(PARIS)
