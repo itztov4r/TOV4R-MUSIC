@@ -185,6 +185,36 @@ def squad_view():
     return view
 
 
+class GameButtons(discord.ui.View):
+    def __init__(self, cog, data):
+        super().__init__(timeout=None)
+        self.cog = cog
+        for rid, name in data:
+            button = discord.ui.Button(label=name, style=discord.ButtonStyle.secondary,
+                                       custom_id=f"l3:game:{rid}")
+            async def toggle(i, rid=rid, name=name):
+                from community_premium import admitted, paused, basic_role, answer
+                if i.guild_id != L3_ID or i.user.bot or i.message.id != cog.get("game_picker_v1"):
+                    return await answer(i, "Unavailable.")
+                await i.response.defer(ephemeral=True)
+                async with cog.bot.locks[("role-menu", L3_ID, i.user.id)]:
+                    if not admitted(cog.bot, i.user) or paused(cog.bot, L3_ID):
+                        return await answer(i, "Check verification or try again later.")
+                    role = i.guild.get_role(rid)
+                    if not role or role.name != name or role.permissions.value or not basic_role(cog.bot, i.guild, role):
+                        return await answer(i, "Role unavailable. Contact staff.")
+                    try:
+                        member = await i.guild.fetch_member(i.user.id)
+                        remove = role in member.roles
+                        change = member.remove_roles if remove else member.add_roles
+                        await change(role, reason="L3CHRAN game choice")
+                    except discord.HTTPException:
+                        return await answer(i, "Discord could not update this role. Please retry.")
+                    await answer(i, ("➖ Rôle retiré • " if remove else "✅ Rôle ajouté • ") + name)
+            button.callback = toggle
+            self.add_item(button)
+
+
 class L3Community(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -207,6 +237,8 @@ class L3Community(commands.Cog):
             self.put("season",today.replace(day=1).isoformat())
         self.settle_today()
         self.init_social()
+        if self.get("game_buttons_v2"):
+            self.bot.add_view(GameButtons(self, self.get("game_buttons_v2")), message_id=self.get("game_picker_v1"))
         self.tick.start()
 
     def cog_unload(self):
@@ -877,8 +909,8 @@ class L3Community(commands.Cog):
 
     async def game_choices(self, guild):
         """Install the fixed L3 game picker once, without changing the general roles menu."""
-        from community_premium import MultiRoleView, basic_role, paused
-        if guild.id != L3_ID or self.get("game_picker_v1") or paused(self.bot, guild.id):
+        from community_premium import basic_role, paused
+        if guild.id != L3_ID or self.get("game_buttons_v2") or paused(self.bot, guild.id):
             return
         channel = guild.get_channel(1575859782395363338)
         if not channel or channel.name != "⚡・roles":
@@ -897,17 +929,19 @@ class L3Community(commands.Cog):
             if post.author.id == self.bot.user.id and post.embeds and post.embeds[0].title == title:
                 msg = post
                 break
-        view = MultiRoleView(self.bot, data)
+        if self.get("game_picker_v1") and not msg:
+            return
+        view = GameButtons(self, data)
         embed = discord.Embed(title=title, colour=0xe63a52,
-            description="اختار لعبة ولا كثر من اللائحة. باش تحيد رول، اختار نفس اللعبة مرة أخرى.\n\n"
-                        "Choisis un ou plusieurs jeux. Sélectionne à nouveau un jeu pour retirer son rôle.")
+            description="كليكي على اللعبة باش تاخد الرول ديالها، وعاود كليكي باش تحيدو.\n\n"
+                        "Un clic pour ajouter le rôle, un autre pour le retirer. Tu peux choisir plusieurs jeux.")
         if msg is None:
             msg = await channel.send(embed=embed, view=view, silent=True)
         else:
             await msg.edit(embed=embed, view=view)
-        self.store.run("INSERT OR REPLACE INTO community_role_menus (message,guild,roles) VALUES(?,?,?)",
-                       (msg.id,guild.id,json.dumps(data)))
         self.put("game_picker_v1", msg.id)
+        self.put("game_buttons_v2", data)
+        self.store.run("DELETE FROM community_role_menus WHERE message=? AND guild=?", (msg.id,guild.id))
 
     async def setup_rooms(self, guild):
         if self.get("installed"):
