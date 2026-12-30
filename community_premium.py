@@ -6,7 +6,7 @@ from discord import app_commands
 from discord.ext import commands
 from level_rewards import tracked_reward, reward_permissions
 from setup_service import reserved_staff_role
-from verification_gate import grant_access, admitted
+from verification_gate import grant_access, admitted, active as gate_active, access_role, access_problem
 
 THEMES={"ruby":("#ef3340",0xef3340),"ocean":("#3498db",0x3498db),"violet":("#9b59b6",0x9b59b6),"emerald":("#2ecc71",0x2ecc71)}
 TEXT={
@@ -82,12 +82,16 @@ class VerifyView(discord.ui.View):
             if role is None: return await answer(i,"Verified role missing. Ask the owner to run /setup.")
             if not basic_role(self.bot,i.guild,role,verification=True):
                 return await answer(i,"Verified role unsafe or above bot role. Ask the owner to check permissions and role hierarchy.")
+            if gate_active(self.bot,i.guild_id):
+                problem=access_problem(self.bot,i.guild,access_role(self.bot,i.guild))
+                if problem:
+                    return await answer(i,"Verification blocked: "+problem+" Ask the server owner to use /security verification.")
             if role not in i.user.roles:
                 try: await i.user.add_roles(role,reason="TOV4R rules acknowledgement")
                 except discord.HTTPException: return await answer(i,"Bot cannot assign this role.")
             if not await grant_access(self.bot,i.user):
                 return await answer(i,"Verified role assigned, but access unavailable. Ask staff to check TOV4R Access.")
-            await answer(i,"✅ Verified / Vérifié • Server access unlocked")
+            await answer(i,"✅ Verified / Vérifié • Server access unlocked (subject to channel permissions)" if gate_active(self.bot,i.guild_id) else "✅ Verified / Vérifié • Rules acknowledged")
 
 class MultiRoleView(discord.ui.View):
     def __init__(self,bot,roles):

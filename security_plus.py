@@ -280,6 +280,65 @@ class SecurityPlus(commands.Cog):
         except discord.HTTPException: status="Private notification unavailable."
         await answer(i,f"Appeal {decision.value}. {status} Existing sanctions unchanged.")
 
+    @security.command(name="verification",description="Owner: check verification and optionally refresh only its existing panel")
+    async def verification(self,i:discord.Interaction,refresh:bool=False):
+        if not owner(i): return await answer(i,"Server owner only.")
+        from verification_gate import active,access_role,access_problem,tracked as gate_tracked
+        from community_premium import basic_role,VerifyView,language,paused
+        from unified_setup import tracked,remember
+        await i.response.defer(ephemeral=True)
+        async with self.bot.locks[("setup",i.guild_id)]:
+            guild=i.guild
+            role=guild.get_role(tracked(self.bot,guild,"role","__verification__"))
+            channel_id=gate_tracked(self.bot,guild.id,"verification_channel") or tracked(self.bot,guild,"channel:verification")
+            channel=guild.get_channel(channel_id)
+            gate=active(self.bot,guild.id)
+            issues=[]
+            if not basic_role(self.bot,guild,role,verification=True):
+                issues.append("TOV4R Verified is missing, unsafe or above the bot role. Check its permissions and Manage Roles.")
+            if gate:
+                problem=access_problem(self.bot,guild,access_role(self.bot,guild))
+                if problem: issues.append(problem)
+            if paused(self.bot,guild.id): issues.append("Anti-raid verification pause is active.")
+            if not isinstance(channel,discord.TextChannel) or not guild.me:
+                issues.append("Tracked verification channel or bot membership missing.")
+            else:
+                p=channel.permissions_for(guild.me)
+                if not (p.view_channel and p.send_messages and p.embed_links and p.read_message_history):
+                    issues.append("Bot lacks View Channel, Send Messages, Embed Links or Read Message History in verification channel.")
+                entry=channel.permissions_for(guild.default_role)
+                if not (entry.view_channel and entry.read_message_history):
+                    issues.append("Unverified members cannot view or read the verification channel.")
+            if issues:
+                return await answer(i,"Verification checks:\n"+"\n".join("⚠️ "+x for x in issues)+"\nNo roles or permissions changed.")
+            if not refresh:
+                return await answer(i,"✅ Role and channel checks passed. Gate: "+("active" if gate else "acknowledgement only")+". Use refresh:True to repair the button if needed.")
+            try:
+                msg=None
+                mid=tracked(self.bot,guild,"panel:verification")
+                if mid:
+                    try: msg=await channel.fetch_message(mid)
+                    except discord.NotFound: pass
+                if msg is None:
+                    async for candidate in channel.history(limit=50):
+                        if candidate.author.id==self.bot.user.id and any(getattr(child,"custom_id",None)=="community:verify:v9" for row in candidate.components for child in row.children):
+                            msg=candidate
+                            break
+                t=language(self.bot,guild.id)
+                e=discord.Embed(title="TOV4R • "+t[2],description=t[3],colour=0x2ecc71)
+                view=VerifyView(self.bot,t[2])
+                if msg is not None:
+                    if msg.author.id!=self.bot.user.id:
+                        return await answer(i,"Tracked message is not owned by this bot. No changes.")
+                    await msg.edit(embed=e,view=view)
+                else:
+                    msg=await channel.send(embed=e,view=view)
+                remember(self.bot,guild,"panel:verification",msg.id,"message")
+                self.bot.add_view(view,message_id=msg.id)
+            except discord.HTTPException:
+                return await answer(i,"Discord rejected the panel refresh. Check channel permissions.")
+            await answer(i,"✅ Verification panel refreshed. No roles or channel permissions changed.")
+
     @security.command(name="panel",description="Show security settings privately")
     async def panel(self,i:discord.Interaction):
         if not owner(i): return await answer(i,"Server owner only.")

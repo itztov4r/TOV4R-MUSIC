@@ -29,3 +29,33 @@ class VerificationGateTest(unittest.TestCase):
         member.roles=[]; member.guild_permissions=discord.Permissions(administrator=True)
         self.assertTrue(admitted(bot,member))
         s.db.close()
+
+class AccessRoleSafetyTest(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import MagicMock
+        self.s=Store(":memory:")
+        self.bot=SimpleNamespace(store=self.s)
+        self.role=MagicMock()
+        self.role.id=10
+        self.role.managed=False
+        self.role.is_default.return_value=False
+        self.role.permissions=discord.Permissions(view_channel=True)
+        self.role.__ge__=lambda a,b:False
+        self.channel=SimpleNamespace(id=11,overwrites_for=lambda role:discord.PermissionOverwrite(send_messages=False,connect=False))
+        self.guild=SimpleNamespace(id=1,me=SimpleNamespace(top_role=20,guild_permissions=discord.Permissions(manage_roles=True)),channels=[self.channel])
+    def tearDown(self): self.s.db.close()
+    def test_deny_only_does_not_break_verification(self):
+        from verification_gate import safe_access
+        self.assertTrue(safe_access(self.bot,self.guild,self.role))
+    def test_explicit_grants_still_block(self):
+        from verification_gate import safe_access
+        self.channel.overwrites_for=lambda role:discord.PermissionOverwrite(view_channel=True,send_messages=False)
+        self.assertFalse(safe_access(self.bot,self.guild,self.role))
+    def test_elevated_permission_still_blocks(self):
+        from verification_gate import safe_access
+        self.role.permissions=discord.Permissions(administrator=True)
+        self.assertFalse(safe_access(self.bot,self.guild,self.role))
+    def test_missing_manage_roles_blocks(self):
+        from verification_gate import safe_access
+        self.guild.me.guild_permissions=discord.Permissions.none()
+        self.assertFalse(safe_access(self.bot,self.guild,self.role))

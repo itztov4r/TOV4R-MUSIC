@@ -25,12 +25,26 @@ def public_access(bot,guild,channel):
     role=access_role(bot,guild)
     return bool(active(bot,guild.id) and role and channel.permissions_for(role).view_channel)
 
-def safe_access(bot,guild,role):
-    if not role or role.managed or role.is_default() or role>=guild.me.top_role: return False
-    if role.permissions.value!=discord.Permissions(view_channel=True).value: return False
+def access_problem(bot,guild,role):
+    """Reject privilege grants, not deny-only restrictions such as a lockdown."""
+    if not role: return "TOV4R Access role missing."
+    if not guild.me or not guild.me.guild_permissions.manage_roles:
+        return "Bot needs Manage Roles."
+    if role.managed or role.is_default() or role>=guild.me.top_role:
+        return "TOV4R Access is managed, invalid, or above the bot role."
+    if role.permissions.value!=discord.Permissions(view_channel=True).value:
+        return "TOV4R Access must have only View Channel as its base permission."
     cfg=bot.store.config(guild.id)
-    if role.id in (cfg["support_role"],cfg["autorole"]): return False
-    return all(ch.overwrites_for(role).is_empty() for ch in guild.channels)
+    if role.id in (cfg["support_role"],cfg["autorole"]):
+        return "TOV4R Access conflicts with a configured support or automatic role."
+    for ch in guild.channels:
+        allow,_=ch.overwrites_for(role).pair()
+        if allow.value:
+            return f"TOV4R Access has explicit permission grants in channel {ch.id}; owner must review."
+    return None
+
+def safe_access(bot,guild,role):
+    return access_problem(bot,guild,role) is None
 
 def normalize_overwrite(overwrite):
     if overwrite.view_channel is True:
@@ -57,7 +71,8 @@ async def install_gate(bot,guild,verify_channel):
         if started: return False,"Gate access role missing; restore permissions before setup."
         role=await guild.create_role(name="TOV4R Access",permissions=discord.Permissions(view_channel=True),mentionable=False,reason="TOV4R verification access")
         remember(bot,guild.id,"access",role.id,"role")
-    if not safe_access(bot,guild,role): return False,"TOV4R Access must only have View Channel and no channel overrides."
+    problem=access_problem(bot,guild,role)
+    if problem: return False,problem
     if not started:
         if not guild.chunked: await guild.chunk(cache=True)
         if not guild.chunked: return False,"Member list incomplete; gate not applied."
