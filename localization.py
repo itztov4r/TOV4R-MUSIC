@@ -36,6 +36,21 @@ STRINGS = {
     "Temps vocal",
     "W9t f vocal"
   ],
+  "profile_voice_eligible": [
+    "Eligible voice activity only",
+    "Temps vocal éligible uniquement",
+    "Ghir lwa9t vocal éligible"
+  ],
+  "profile_voice_disabled": [
+    "Voice tracking is currently disabled",
+    "Suivi vocal actuellement désactivé",
+    "Compteur vocal daba désactivé"
+  ],
+  "profile_self_only": [
+    "You can only view your own profile.",
+    "Vous pouvez consulter uniquement votre propre profil.",
+    "T9der tchof ghir profil dyalek."
+  ],
   "badges": [
     "Badges",
     "Badges",

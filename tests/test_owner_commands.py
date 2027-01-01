@@ -39,3 +39,38 @@ class OwnerCommandsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await OwnerCommandTree.interaction_check(None,i))
         i.data={"name":"report_member","type":1}
         self.assertFalse(await OwnerCommandTree.interaction_check(None,i))
+
+    async def test_self_profile_commands_public_only_in_guild(self):
+        response=SimpleNamespace(is_done=lambda:False,send_message=AsyncMock(),autocomplete=AsyncMock())
+        i=SimpleNamespace(guild=SimpleNamespace(owner_id=10),user=SimpleNamespace(id=20),type=discord.InteractionType.application_command,response=response,data={"name":"profile","type":1})
+        for name in ("profile","rank"):
+            i.data["name"]=name
+            self.assertTrue(await OwnerCommandTree.interaction_check(None,i))
+        i.data["name"]="leaderboard"
+        self.assertFalse(await OwnerCommandTree.interaction_check(None,i))
+        i.guild=None
+        i.data["name"]="profile"
+        self.assertFalse(await OwnerCommandTree.interaction_check(None,i))
+
+    async def test_profile_self_only_and_owner_access(self):
+        from unittest.mock import Mock
+        from bot import Features
+        from store import Store
+        store=Store(":memory:")
+        self.addCleanup(store.db.close)
+        cog=Features(SimpleNamespace(store=store))
+        cog.profile_embed=Mock(return_value=discord.Embed(title="Profile"))
+        user=SimpleNamespace(id=20,bot=False)
+        other=SimpleNamespace(id=21,bot=False)
+        response=SimpleNamespace(is_done=lambda:False,send_message=AsyncMock())
+        i=SimpleNamespace(guild=SimpleNamespace(owner_id=10),guild_id=1,user=user,response=response)
+        await cog.profile.callback(cog,i,None)
+        cog.profile_embed.assert_called_once_with(1,user)
+        self.assertTrue(response.send_message.await_args.kwargs["ephemeral"])
+        cog.profile_embed.reset_mock()
+        await cog.rank.callback(cog,i,other)
+        cog.profile_embed.assert_not_called()
+        self.assertTrue(response.send_message.await_args.kwargs["ephemeral"])
+        i.user=SimpleNamespace(id=10,bot=False)
+        await cog.profile.callback(cog,i,other)
+        cog.profile_embed.assert_called_once_with(1,other)

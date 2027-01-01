@@ -73,9 +73,9 @@ class OwnerCommandTree(app_commands.CommandTree):
     async def interaction_check(self,interaction):
         if server_owner(interaction.guild,interaction.user):
             return True
-        # The only public slash command is a private report submission.
+        # Public exceptions are private reports, appeals and self-profile reads.
         data=getattr(interaction,'data',None) or {}
-        if interaction.type==discord.InteractionType.application_command and data.get('type',1)==1 and (data.get('name')=='appeal' or (interaction.guild and data.get('name')=='report_member')):
+        if interaction.type==discord.InteractionType.application_command and data.get('type',1)==1 and (data.get('name')=='appeal' or (interaction.guild and data.get('name') in ('report_member','profile','rank'))):
             return True
         if interaction.type==discord.InteractionType.autocomplete:
             await interaction.response.autocomplete([])
@@ -1011,7 +1011,7 @@ class Features(commands.Cog):
             '/health · /security panel · /security configure · /security score · /security lockdown\n'
             '/security quarantine · /security quarantine_release · /security quarantine_list · /security warn_reset\n'
             '/blacklist_add · /blacklist_remove · /blacklist_list · /security restore · /security reports · /security appeals\n'
-            'Public exceptions: /report_member · /appeal. Other slash commands: server owner only.\n'
+            'Public exceptions: /profile · /rank (self only) · /report_member · /appeal. Other slash commands: server owner only.\n'
             '/ticket_control · /ticket_add · /ticket_remove · /ticket_rename · /ticket_priority · /ticket_history · /ticket_stats\n/giveaway · /giveaway_end · /giveaway_reroll · /giveaway_history · /transcript\n/backup · /backup_list · /backup_restore\n'
             f'**{t("server_manager")}**\n/server scan · /server bots · /server fix_everyone\n'
             '/server harden_role · /server remove_role · /server move_channel\n'
@@ -1109,7 +1109,9 @@ class Features(commands.Cog):
         activity=self.bot.store.one('SELECT messages,voice_seconds FROM activity WHERE guild=? AND user=?',(guild_id,member.id)) or {'messages':0,'voice_seconds':0}
         minutes=activity['voice_seconds']//60
         e.add_field(name='💬 '+t('messages'),value=f"{activity['messages']:,}")
-        e.add_field(name='🎙 '+t('voice_time'),value=f'{minutes//60}h {minutes%60:02d}m')
+        cfg=self.bot.store.config(guild_id)
+        voice_note=t('profile_voice_eligible') if cfg['levels'] and cfg['voice_xp'] else t('profile_voice_disabled')
+        e.add_field(name='🎙 '+t('voice_time'),value=f'{minutes//60}h {minutes%60:02d}m\n{voice_note}')
         badges=['🌱 '+t('member')]
         if lv>=5: badges.append('⭐ '+t('level')+' 5')
         if lv>=10: badges.append('🏆 '+t('level')+' 10')
@@ -1179,15 +1181,22 @@ class Features(commands.Cog):
             return await reply(i,tr(self.bot,i.guild_id,'unlock_first'))
         await reply(i,tr(self.bot,i.guild_id,'profile_updated'))
 
-    @app_commands.guild_only()
-    @app_commands.command(description='View a member profile, level, rank and XP progress')
-    async def profile(self,i:discord.Interaction,member:discord.Member|None=None):
-        await i.response.send_message(embed=self.profile_embed(i.guild_id,member or i.user))
+    async def send_profile(self,i,member=None):
+        if not i.guild or i.user.bot:
+            return await reply(i,'Profiles are available to human server members only.')
+        if member is not None and member.id!=i.user.id and not server_owner(i.guild,i.user):
+            return await reply(i,tr(self.bot,i.guild_id,'profile_self_only'))
+        await i.response.send_message(embed=self.profile_embed(i.guild_id,member or i.user),ephemeral=True)
 
     @app_commands.guild_only()
-    @app_commands.command(description='See your level and XP')
+    @app_commands.command(description='View your profile, voice time, level and XP; owner can inspect other members')
+    async def profile(self,i:discord.Interaction,member:discord.Member|None=None):
+        await self.send_profile(i,member)
+
+    @app_commands.guild_only()
+    @app_commands.command(description='See your level, rank, XP and activity privately')
     async def rank(self,i:discord.Interaction,member:discord.Member|None=None):
-        await i.response.send_message(embed=self.profile_embed(i.guild_id,member or i.user))
+        await self.send_profile(i,member)
     @app_commands.guild_only()
     @app_commands.command(description='Top 10 community members by XP')
     async def leaderboard(self,i:discord.Interaction):
