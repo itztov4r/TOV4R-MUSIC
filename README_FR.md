@@ -5,7 +5,7 @@ Bot communautaire Discord, séparé du service musique. La branche de production
 ## Démarrage et accès
 
 - Sur un nouveau serveur uniquement : `/setup`. Pour un serveur existant, les mises à jour conservent les réglages SQLite; ne relancer le setup que si une reconfiguration est nécessaire.
-- Commandes slash et préfixe réservées au propriétaire du serveur. Exceptions publiques: `/profile` et `/rank` (profil personnel, réponse privée), `/report_member` et `/appeal`. Le propriétaire peut consulter les autres profils. Les boutons communautaires ont leurs propres contrôles.
+- Commandes slash et préfixe réservées au propriétaire du serveur. Exceptions publiques: `/profile` et `/rank` (profil personnel, réponse privée), `/report_member` et `/appeal`. Le propriétaire peut consulter les autres profils. Dans un salon public, tout membre admis peut écrire `p` pour publier volontairement son propre profil (XP, rang, messages et temps vocal); délai de 10 secondes entre affichages, sans gain XP. Les commandes `/profile` et `/rank` restent privées. Les boutons communautaires ont leurs propres contrôles.
 - Permissions: accorder uniquement les permissions nécessaires. Placez le rôle du bot au-dessus des rôles à modérer. Discord interdit notamment le timeout des administrateurs et du propriétaire. Ne pas donner Administrator au bot par défaut.
 
 ## Sécurité et modération

@@ -95,6 +95,7 @@ class Community(commands.Bot):
         self.store=store or Store(os.getenv('DATABASE_PATH','data/community.db'))
         self.locks=collections.defaultdict(asyncio.Lock)
         self.spam=collections.defaultdict(collections.deque)
+        self.profile_chat_cooldown={}
         self.web_runner=None
         self.voice_previous=set()
         self.voice_sample_at=None
@@ -486,6 +487,24 @@ class Community(commands.Bot):
                 return
             await message.channel.send(f'✅ Private template applied to **{discord.utils.escape_markdown(guild.name)}**. {created} new resources. Existing resources were not edited. Ticket/voice automation and status messages still need separate configuration.')
 
+    async def show_chat_profile(self,message):
+        # The exact "p" shortcut publishes only the requesting member's own profile.
+        guild,member,channel=message.guild,message.author,message.channel
+        if not admitted(self,member) or not public_access(self,guild,channel):
+            return
+        if self.store.one('SELECT channel FROM tickets WHERE guild=? AND channel=?',(guild.id,channel.id)):
+            return
+        cog=self.get_cog('Features')
+        if cog is None: return
+        key=(guild.id,member.id)
+        now=time.monotonic()
+        if now-self.profile_chat_cooldown.get(key,float('-inf'))<10: return
+        self.profile_chat_cooldown[key]=now
+        try:
+            await channel.send(embed=cog.profile_embed(guild.id,member),allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            log.debug('Chat profile delivery unavailable in channel %s',channel.id)
+
     async def on_message(self,message):
         if message.author.bot: return
         if not message.guild:
@@ -495,6 +514,9 @@ class Community(commands.Bot):
         if not isinstance(message.author,discord.Member): return
         cfg=self.store.config(message.guild.id)
         if await self.automod.handle(message): return
+        if message.content.strip().casefold()=='p':
+            await self.show_chat_profile(message)
+            return
         self.l3.count(message.author,message.channel,"chat")
         if message.content.startswith('.'):
             if server_owner(message.guild,message.author):
@@ -672,6 +694,7 @@ class Community(commands.Bot):
             except discord.HTTPException: log.warning('Giveaway delivery deferred %s',r['message'])
         now=time.monotonic()
         self.security.prune(now)
+        self.profile_chat_cooldown={key:at for key,at in self.profile_chat_cooldown.items() if now-at<10}
         if now-self.last_security_backup_check>=600:
             self.last_security_backup_check=now
             from server_manager import snapshot
@@ -1011,7 +1034,7 @@ class Features(commands.Cog):
             '/health · /security panel · /security configure · /security score · /security lockdown\n'
             '/security quarantine · /security quarantine_release · /security quarantine_list · /security warn_reset\n'
             '/blacklist_add · /blacklist_remove · /blacklist_list · /security restore · /security reports · /security appeals\n'
-            'Public exceptions: /profile · /rank (self only) · /report_member · /appeal. Other slash commands: server owner only.\n'
+            'Public exceptions: p (own profile in public chat) · /profile · /rank (self only) · /report_member · /appeal. Other slash commands: server owner only.\n'
             '/ticket_control · /ticket_add · /ticket_remove · /ticket_rename · /ticket_priority · /ticket_history · /ticket_stats\n/giveaway · /giveaway_end · /giveaway_reroll · /giveaway_history · /transcript\n/backup · /backup_list · /backup_restore\n'
             f'**{t("server_manager")}**\n/server scan · /server bots · /server fix_everyone\n'
             '/server harden_role · /server remove_role · /server move_channel\n'

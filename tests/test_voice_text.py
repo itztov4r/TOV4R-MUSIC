@@ -118,3 +118,54 @@ class TextVoiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ows[member].send_messages)
         self.assertTrue(ows[owner].connect)
         self.assertEqual(opts['user_limit'],0)
+
+    async def test_p_posts_only_own_profile_publicly_and_respects_automod(self):
+        from bot import Features
+        from unittest.mock import patch
+        features=Features(self.bot)
+        await self.bot.add_cog(features)
+        features.profile_embed=Mock(return_value=discord.Embed(title="Profile"))
+        member=Mock(spec=discord.Member)
+        member.bot=False
+        member.id=3
+        guild=SimpleNamespace(id=1,owner_id=2,default_role=object())
+        member.guild=guild
+        channel=SimpleNamespace(id=10,send=AsyncMock(),permissions_for=lambda _:discord.Permissions(view_channel=True))
+        message=SimpleNamespace(guild=guild,author=member,content="p",channel=channel)
+        self.bot.automod.handle=AsyncMock(return_value=False)
+        self.bot.l3=SimpleNamespace(count=Mock())
+        with patch("bot.time.monotonic",return_value=100):
+            await self.bot.on_message(message)
+            await self.bot.on_message(message)
+        features.profile_embed.assert_called_once_with(1,member)
+        channel.send.assert_awaited_once()
+        self.assertFalse(channel.send.await_args.kwargs["allowed_mentions"].everyone)
+        self.assertEqual(self.s.all("SELECT * FROM xp"),[])
+        self.bot.l3.count.assert_not_called()
+        self.bot.automod.handle.return_value=True
+        with patch("bot.time.monotonic",return_value=120):
+            await self.bot.on_message(message)
+        channel.send.assert_awaited_once()
+
+    async def test_p_does_not_post_in_private_channel_or_accept_other_target(self):
+        from bot import Features
+        features=Features(self.bot)
+        await self.bot.add_cog(features)
+        features.profile_embed=Mock(return_value=discord.Embed(title="Profile"))
+        member=Mock(spec=discord.Member)
+        member.bot=False
+        member.id=3
+        guild=SimpleNamespace(id=1,owner_id=2,default_role=object())
+        member.guild=guild
+        channel=SimpleNamespace(id=10,send=AsyncMock(),permissions_for=lambda _:discord.Permissions.none())
+        guild.get_role=lambda _:None
+        message=SimpleNamespace(guild=guild,author=member,content="p",channel=channel)
+        self.bot.automod.handle=AsyncMock(return_value=False)
+        self.bot.l3=SimpleNamespace(count=Mock())
+        self.s.update(1,{"levels":False})
+        await self.bot.on_message(message)
+        channel.permissions_for=lambda _:discord.Permissions(view_channel=True)
+        message.content="p <@4>"
+        await self.bot.on_message(message)
+        features.profile_embed.assert_not_called()
+        channel.send.assert_not_awaited()
